@@ -19,28 +19,33 @@
 //! (unobservable) discard count, and a browser that redraws every frame corrects
 //! it on the next transmit anyway.
 //!
-//! The anchor is read off whichever grid is active, and the alt screen has no
-//! history of its own — so an image placed there records a small absolute row
-//! that resolves against the primary grid once the app exits. A sender that
-//! deletes its own images on the way out (the normal case) is unaffected; one
-//! that dies without an `a=d` can leave a frame anchored over the primary
-//! screen. Modelling that properly wants a per-screen store rather than one
-//! keyed on the displayed grid.
+//! Images and uploads are stored separately for the primary and alternate grids.
+//!
+//! # Uploads and placements
+//!
+//! Kitty splits an image from where it appears: an upload is pixels under an
+//! `i=` id, a *placement* says which part of them to draw and where. The store
+//! models both, because a sender that owns its viewport repaints that way — it
+//! deletes every placement, redraws its text, then places the same image again
+//! (an `a=p` command carrying geometry and no pixels at all). Keeping the
+//! uploads is what makes that repaint cost tens of bytes instead of a re-sent
+//! frame, and it is why the lowercase delete selectors (`a`, `i`, `p`) keep the
+//! pixels while the uppercase ones (`A`, `I`, `P`) free them.
 //!
 //! GPUI's sprite atlas expects **BGRA** pixels (it swaps R↔B when caching an
 //! `image` crate `RgbaImage` — see `gpui::img`), so [`decode`] does the swap once
 //! at ingest; the placed [`RenderImage`] is uploaded verbatim thereafter.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use gpui::RenderImage;
+use gpui::{Pixels, Point, RenderImage, Size, point, px, size};
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
 
-use tty7_core::core::kitty_graphics::{Image, ImageDelete, WireFormat};
+use tty7_core::core::kitty_graphics::{Image, ImageDelete, Placement, WireFormat};
 
 /// One image placed on the grid, ready to blit.
 #[derive(Clone)]
@@ -60,19 +65,100 @@ pub struct PlacedImage {
     /// from the pixel size and the cell size at paint time".
     pub cols: u32,
     pub rows: u32,
+    /// The rectangle of the source image this placement shows, in image pixels:
+    /// `x`, `y`, `w`, `h`. A zero width or height means "to the edge". A sender
+    /// that scrolls a tall image crops it this way rather than drawing past the
+    /// row it anchored at, so the crop is part of the placement, not a redraw of
+    /// the pixels.
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    /// Sub-cell offset of the placement's top-left, in device pixels (`X`/`Y`).
+    pub cell_x: i32,
+    pub cell_y: i32,
+    /// `z=` — stacking order; higher paints on top.
+    pub z_index: i32,
     /// The kitty image id (`i=`) and placement id (`p=`), for targeted deletes.
     /// `id == 0` is an anonymous image, removable only by a delete-all.
     pub id: u32,
     pub placement: u32,
+    /// Unique per placement instance within a store, so the paint path can tell
+    /// its snapshot apart from a replacement even when both reference the same
+    /// decoded pixels (which shared data now makes common).
+    pub key: u64,
     /// Set immediately before the paint path hands this frame to GPUI. Frames
     /// replaced before their first paint have no atlas allocation to evict and
     /// can release their pixel buffer immediately.
     pub painted: Arc<AtomicBool>,
 }
 
-/// A pane's placed images plus the retired render images awaiting atlas
-/// eviction, shared between the reader thread (writer) and the paint path
-/// (reader).
+impl PlacedImage {
+    /// Where to blit the *whole* image so that the source region this placement
+    /// asks for — `x=`/`y=`/`w=`/`h=`, a zero extent meaning "to the edge", as
+    /// the spec puts it — exactly fills `band`, the cell rectangle in logical
+    /// pixels. The point is returned relative to the band's origin; the caller
+    /// clips the blit to the band.
+    ///
+    /// Mapping the rectangle instead of re-cutting the bitmap is what keeps a
+    /// scroll cheap: the sender's crop costs no second texture and no second
+    /// decode, only a different scale and a negative offset. With no crop this
+    /// reduces to the image scaled to fill the band on both axes.
+    ///
+    /// The origin is settled before the extent, because an omitted `w=`/`h=`
+    /// means the rest of the image *from that origin*, not the whole image:
+    /// defaulting it to the full size would put the origin outside the region
+    /// and clamp it away, quietly drawing from the top-left instead.
+    pub fn source_blit(&self, band: Size<Pixels>) -> (Point<Pixels>, Size<Pixels>) {
+        let src_x = self.src_x.min(self.width_px);
+        let src_y = self.src_y.min(self.height_px);
+        // `decode` refuses a zero-sized image, so these are floors on a
+        // degenerate *region*, and the divides below are safe.
+        let src_w = if self.src_w == 0 {
+            self.width_px - src_x
+        } else {
+            self.src_w.min(self.width_px - src_x)
+        }
+        .max(1);
+        let src_h = if self.src_h == 0 {
+            self.height_px - src_y
+        } else {
+            self.src_h.min(self.height_px - src_y)
+        }
+        .max(1);
+        let band_w: f32 = band.width.into();
+        let band_h: f32 = band.height.into();
+        let per_x = band_w / src_w as f32;
+        let per_y = band_h / src_h as f32;
+        (
+            point(px(-(src_x as f32 * per_x)), px(-(src_y as f32 * per_y))),
+            size(
+                px(self.width_px as f32 * per_x),
+                px(self.height_px as f32 * per_y),
+            ),
+        )
+    }
+}
+
+/// One decoded image the store can place again — the pixel half of kitty's
+/// model, as distinct from the placements drawn from it.
+///
+/// Keeping it is what lets an `a=p` placement cost tens of bytes: a sender that
+/// uploads once and re-places on every repaint (pi's fullscreen mode, most TUIs
+/// that own their viewport) never has to re-send a frame tty7 has already
+/// decoded.
+struct StoredImage {
+    render: Arc<RenderImage>,
+    width_px: u32,
+    height_px: u32,
+    painted: Arc<AtomicBool>,
+    /// Decoded size, for the byte budget below.
+    bytes: usize,
+}
+
+/// A pane's decoded uploads, their placements, and the retired render images
+/// awaiting atlas eviction — shared between the reader thread (writer) and the
+/// paint path (reader).
 ///
 /// `retired` is the other half of the fix for a browser that repaints at 60fps:
 /// each transmitted frame becomes a fresh [`RenderImage`] with a new atlas id,
@@ -82,89 +168,231 @@ pub struct PlacedImage {
 /// superseded `Arc`s here and the paint path drains and drops them.
 #[derive(Default)]
 struct StoreInner {
+    /// Decoded pixels by image id (`i=`). Anonymous images (`i` unset) can't be
+    /// re-placed and so are never stored here, only placed.
+    data: HashMap<u32, StoredImage>,
+    /// Ids in upload order, oldest first — the eviction order for `data`.
+    order: VecDeque<u32>,
+    data_bytes: usize,
     placed: Vec<PlacedImage>,
+    next_key: u64,
     retired: Vec<Arc<RenderImage>>,
 }
 
 /// A pane's placed images, shared between the reader thread (writer) and the
 /// paint path (reader).
 #[derive(Clone, Default)]
-pub struct ImageStore(Arc<Mutex<StoreInner>>);
+pub struct ImageStore {
+    primary: Arc<Mutex<StoreInner>>,
+    alternate: Arc<Mutex<StoreInner>>,
+    alt: bool,
+}
 
 /// Cap on placed images retained at once. A browser deletes-then-transmits every
 /// frame, so the live set is tiny; this only bounds a sender that transmits
 /// without ever deleting, dropping the oldest rather than growing without limit.
 const MAX_IMAGES: usize = 256;
 
+/// Cap on decoded images held for re-placement, mirroring [`MAX_IMAGES`]: one
+/// entry per image that can still be placed, and an image with a placement
+/// alive belongs in here or its placements could never be re-drawn.
+const MAX_STORED_IMAGES: usize = MAX_IMAGES;
+
+/// Cap on the decoded bytes held for re-placement. Bounds what
+/// [`MAX_STORED_IMAGES`] can't: 256 4K frames would be ~8 GB, and a sender is
+/// told nothing when the store trims — kitty drops its oldest images under a
+/// memory budget too, and the sender recovers the same way here: by
+/// re-transmitting when it finds an id it needs is gone.
+const MAX_STORED_BYTES: usize = 64 << 20;
+
 impl ImageStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Place a freshly received image at (`anchor_row`, `anchor_col`). A new
-    /// transmission with the same identity as an existing one replaces it in
-    /// place (kitty reuses an id to update an image); otherwise it is appended.
-    /// The replaced frame's render image is retired for atlas eviction.
-    pub fn place(&self, img: PlacedImage) {
-        let Ok(mut inner) = self.0.lock() else { return };
-        let StoreInner { placed, retired } = &mut *inner;
-        // Same (id, placement) → replace. An anonymous image (id 0) never
-        // matches, so each anonymous transmit is a distinct placement.
-        if img.id != 0 {
-            placed.retain(|p| {
-                let same = p.id == img.id && p.placement == img.placement;
-                if same {
-                    retire_if_painted(p, retired);
-                }
-                !same
-            });
-        }
-        placed.push(img);
-        let overflow = placed.len().saturating_sub(MAX_IMAGES);
-        if overflow > 0 {
-            for p in placed.drain(..overflow) {
-                retire_if_painted(&p, retired);
-            }
+    /// Return a handle permanently bound to the selected grid.
+    pub fn for_screen(&self, alt: bool) -> Self {
+        Self {
+            primary: self.primary.clone(),
+            alternate: self.alternate.clone(),
+            alt,
         }
     }
 
-    /// Apply a delete selector. Only the targets a sender tty7 faces actually
-    /// uses are honored (all / by id / by placement); richer kitty selectors
-    /// (by cell, by z-index, by number) are left in place rather than guessed.
-    /// Removed frames' render images are retired for atlas eviction.
-    pub fn delete(&self, del: &ImageDelete) {
-        let Ok(mut inner) = self.0.lock() else { return };
-        let retire = |p: &PlacedImage, keep: bool, retired: &mut Vec<Arc<RenderImage>>| {
-            if !keep {
-                retire_if_painted(p, retired);
-            }
-            keep
+    fn inner(&self) -> &Mutex<StoreInner> {
+        if self.alt {
+            &self.alternate
+        } else {
+            &self.primary
+        }
+    }
+
+    /// Clear this screen; use the worker's `clear_screen` when decoding.
+    pub fn clear_screen(&self) {
+        if let Ok(mut inner) = self.inner().lock() {
+            inner.drop_placements(|_| true);
+            inner.drop_all_data();
+        }
+    }
+
+    /// Decode a snapshot frame on the reader thread, preserving every upload
+    /// and its order with subsequent placements and live operations.
+    pub fn apply_snapshot_image(&self, mut frame: PendingFrame) -> bool {
+        let Some((data, width_px, height_px)) = decode(&mut frame.img) else {
+            return false;
         };
-        let StoreInner { placed, retired } = &mut *inner;
+        let img = &frame.img;
+        let placed = PlacedImage {
+            data, anchor_row: frame.anchor_row, anchor_col: frame.anchor_col,
+            width_px, height_px, cols: img.cols, rows: img.rows,
+            src_x: img.src_x, src_y: img.src_y, src_w: img.src_w, src_h: img.src_h,
+            cell_x: img.cell_x, cell_y: img.cell_y, z_index: img.z_index,
+            id: img.id, placement: img.placement, key: 0,
+            painted: Arc::new(AtomicBool::new(false)),
+        };
+        if img.transmit_only { self.file(placed); } else { self.place(placed); }
+        true
+    }
+
+    /// Place a freshly received image at (`anchor_row`, `anchor_col`), filing
+    /// its pixels under `i=` so a later `a=p` can place them again. A new
+    /// transmission with the same id replaces the pixels *and* every placement
+    /// drawn from them (kitty reuses an id to update an image); otherwise the
+    /// placement is appended. A named image larger than the stored byte budget
+    /// is rejected after removing any older upload with the same id. Anything
+    /// superseded is retired for atlas eviction.
+    pub fn place(&self, img: PlacedImage) {
+        let Ok(mut inner) = self.inner().lock() else {
+            return;
+        };
+        if !inner.store_data(&img) {
+            return;
+        }
+        // A transmission places the image at the cursor it arrived on; a
+        // placement already on screen under the same `i=`/`p=` is the thing
+        // being redrawn, not a second copy.
+        inner.push_placement(img, true);
+    }
+
+    /// File an upload's pixels without drawing them. This is what a
+    /// placement-only delete leaves behind: the sender still expects the image to
+    /// exist — its next repaint places it with `a=p` — but the picture it put up
+    /// is gone. Anonymous images can never be re-placed, so there is nothing to
+    /// file for those.
+    pub fn file(&self, img: PlacedImage) {
+        let Ok(mut inner) = self.inner().lock() else {
+            return;
+        };
+        inner.store_data(&img);
+    }
+    /// Place an image transmitted earlier, from an `a=p` command.
+    ///
+    /// Returns whether a placement was drawn. An id the store no longer holds —
+    /// an upload from before this client attached, or one dropped by the budget
+    /// — is refused, and the sender recovers the only way it can: by
+    /// re-transmitting. Nothing about that is fatal, so it stays quiet.
+    ///
+    /// A placement with no `p=` is a *new* placement, as kitty says: one image can
+    /// be on screen twice, and a sender that repaints deletes its old placements
+    /// first (`d=a` — exactly what pi does). A `p=` naming a placement that is
+    /// already there replaces that one.
+    pub fn place_at(&self, placement: &Placement, anchor_row: i64, anchor_col: usize) -> bool {
+        let Ok(mut inner) = self.inner().lock() else {
+            return false;
+        };
+        let Some(stored) = inner.data.get(&placement.id) else {
+            return false;
+        };
+        let img = PlacedImage {
+            data: stored.render.clone(),
+            anchor_row,
+            anchor_col,
+            width_px: stored.width_px,
+            height_px: stored.height_px,
+            cols: placement.cols,
+            rows: placement.rows,
+            src_x: placement.src_x,
+            src_y: placement.src_y,
+            src_w: placement.src_w,
+            src_h: placement.src_h,
+            cell_x: placement.cell_x,
+            cell_y: placement.cell_y,
+            z_index: placement.z_index,
+            id: placement.id,
+            placement: placement.placement,
+            key: 0,
+            painted: stored.painted.clone(),
+        };
+        // A named placement is a position the sender can target again (`d=p`),
+        // so it replaces itself; an unnamed one is simply added.
+        let replace = placement.placement != 0;
+        inner.push_placement(img, replace);
+        true
+    }
+
+    /// Apply a delete selector.
+    ///
+    /// Case matters here, and collapsing it was a bug: lowercase `a` removes
+    /// the visible placements but *keeps* the uploaded pixels, which is how a
+    /// sender that owns its viewport repaints — delete every placement, rewrite
+    /// the text, place again. Uppercase `A` frees the pixels too. The same
+    /// distinction runs through `i`/`I` and `p`/`P`.
+    ///
+    /// Selectors tty7 doesn't model (by cell, by z-index, by number) leave the
+    /// store untouched rather than guessing.
+    pub fn delete(&self, del: &ImageDelete) {
+        let Ok(mut inner) = self.inner().lock() else {
+            return;
+        };
         match del.target {
-            // All visible placements. Case only governs whether kitty also frees
-            // the image data; the client frees unconditionally, so both clear.
-            b'a' | b'A' => {
-                for p in placed.drain(..) {
-                    retire_if_painted(&p, retired);
+            b'a' => {
+                inner.drop_placements(|_| true);
+            }
+            b'A' => {
+                inner.drop_placements(|_| true);
+                inner.drop_all_data();
+            }
+            b'i' => {
+                inner.drop_placements(|p| p.id == del.id);
+            }
+            b'I' => {
+                inner.drop_placements(|p| p.id == del.id);
+                inner.drop_data(del.id);
+            }
+            b'p' | b'P' => {
+                // Scoped to its image when an id is given, across images when not.
+                let matched: Vec<u32> = inner
+                    .placed
+                    .iter()
+                    .filter(|p| p.placement == del.placement && (del.id == 0 || p.id == del.id))
+                    .map(|p| p.id)
+                    .collect();
+                inner.drop_placements(|p| {
+                    p.placement == del.placement && (del.id == 0 || p.id == del.id)
+                });
+                if del.target == b'P' {
+                    for id in matched {
+                        inner.drop_data(id);
+                    }
                 }
             }
-            // By image id.
-            b'i' | b'I' => placed.retain(|p| retire(p, p.id != del.id, retired)),
-            // By placement id (scoped to its image when an id is also given).
-            b'p' | b'P' => placed.retain(|p| {
-                let keep = p.placement != del.placement || (del.id != 0 && p.id != del.id);
-                retire(p, keep, retired)
-            }),
             // A selector we don't model: leave the store untouched.
             _ => {}
         }
     }
 
-    /// Snapshot the placed images for a paint pass. Cheap: the live set is small
-    /// and `PlacedImage` is a handful of fields plus an `Arc` clone.
+    /// Snapshot the placed images for a paint pass, lowest `z=` first so the
+    /// stack that reaches the scene matches what the sender asked for. Cheap:
+    /// the live set is small and `PlacedImage` is a handful of fields plus an
+    /// `Arc` clone.
     pub fn snapshot(&self) -> Vec<PlacedImage> {
-        self.0.lock().map(|s| s.placed.clone()).unwrap_or_default()
+        let Ok(inner) = self.inner().lock() else {
+            return Vec::new();
+        };
+        let mut placed = inner.placed.clone();
+        // Stable, so placements with the same `z` keep arrival order.
+        placed.sort_by_key(|p| p.z_index);
+        placed
     }
 
     /// Claim one still-current placement immediately before painting it.
@@ -172,14 +400,15 @@ impl ImageStore {
     /// The store lock closes the race with replacement: once this returns true,
     /// a replacing frame must retire the old atlas image. If the snapshot is
     /// already stale, it is not painted and needs no later atlas cleanup.
+    ///
+    /// The claim is keyed on the placement's own identity, not on its pixels:
+    /// placements of one image share the decoded buffer, so a pointer compare
+    /// would let a stale snapshot of the *old* placement claim the new one.
     pub fn claim_for_paint(&self, image: &PlacedImage) -> bool {
-        self.0
+        self.inner()
             .lock()
             .map(|inner| {
-                let current = inner
-                    .placed
-                    .iter()
-                    .any(|placed| Arc::ptr_eq(&placed.data, &image.data));
+                let current = inner.placed.iter().any(|placed| placed.key == image.key);
                 if current {
                     image.painted.store(true, Ordering::Release);
                 }
@@ -193,45 +422,187 @@ impl ImageStore {
     /// one place with `&mut Window` — is what stops a 60fps re-transmitting
     /// sender from leaking a GPU tile per frame and dragging the compositor down.
     pub fn take_retired(&self) -> Vec<Arc<RenderImage>> {
-        self.0
-            .lock()
-            .map(|mut s| std::mem::take(&mut s.retired))
-            .unwrap_or_default()
+        [&self.primary, &self.alternate]
+            .into_iter()
+            .flat_map(|store| {
+                store
+                    .lock()
+                    .map(|mut s| std::mem::take(&mut s.retired))
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     /// Drain every image that may have an atlas allocation when its pane is
     /// released. The caller must stop the decode worker first so no new frame
     /// can land after this drain.
     pub fn take_for_release(&self) -> Vec<Arc<RenderImage>> {
-        self.0
-            .lock()
-            .map(|mut inner| {
-                let mut images = std::mem::take(&mut inner.retired);
-                for placed in inner.placed.drain(..) {
-                    if placed.painted.load(Ordering::Acquire) {
-                        images.push(placed.data);
-                    }
-                }
-                images
+        [&self.primary, &self.alternate]
+            .into_iter()
+            .flat_map(|store| {
+                store
+                    .lock()
+                    .map(|mut inner| {
+                        let mut images = std::mem::take(&mut inner.retired);
+                        // Every filed image, plus any anonymous placement (which never
+                        // gets filed — it can't be re-placed).
+                        for (_, stored) in inner.data.drain() {
+                            if stored.painted.load(Ordering::Acquire) {
+                                images.push(stored.render);
+                            }
+                        }
+                        inner.order.clear();
+                        inner.data_bytes = 0;
+                        for placed in inner.placed.drain(..) {
+                            if placed.id == 0 && placed.painted.load(Ordering::Acquire) {
+                                images.push(placed.data);
+                            }
+                        }
+                        images
+                    })
+                    .unwrap_or_default()
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// Drop everything (the grid was cleared, so every anchor is meaningless).
-    /// Placed frames are retired so their atlas tiles are still evicted.
+    /// The uploaded pixels go with the placements — a `RIS` wipes kitty's store
+    /// too, and keeping them would leave atlas tiles alive with nothing able to
+    /// place them. Retired frames are evicted as usual.
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.0.lock() {
-            let StoreInner { placed, retired } = &mut *inner;
-            for p in placed.drain(..) {
-                retire_if_painted(&p, retired);
-            }
-        }
+        self.for_screen(false).clear_screen();
+        self.for_screen(true).clear_screen();
     }
 }
 
-fn retire_if_painted(img: &PlacedImage, retired: &mut Vec<Arc<RenderImage>>) {
-    if img.painted.load(Ordering::Acquire) {
-        retired.push(img.data.clone());
+impl StoreInner {
+    /// File decoded pixels under their id, superseding an earlier upload of the
+    /// same id (and, with it, every placement drawn from those older pixels).
+    /// Anonymous images can't be re-placed, so they are not filed at all.
+    /// Returns false if a named image exceeds the byte budget.
+    fn store_data(&mut self, img: &PlacedImage) -> bool {
+        if img.id == 0 {
+            return true;
+        }
+        self.drop_data(img.id);
+        let bytes = (img.width_px as usize)
+            .saturating_mul(img.height_px as usize)
+            .saturating_mul(4);
+        // Reject before evicting other uploads: this image could never fit, and
+        // adding a placement without filed pixels would leave it untracked.
+        if bytes > MAX_STORED_BYTES {
+            return false;
+        }
+        self.order.push_back(img.id);
+        self.data_bytes = self.data_bytes.saturating_add(bytes);
+        self.data.insert(
+            img.id,
+            StoredImage {
+                render: img.data.clone(),
+                width_px: img.width_px,
+                height_px: img.height_px,
+                painted: img.painted.clone(),
+                bytes,
+            },
+        );
+        self.enforce_budget();
+        true
+    }
+
+    /// Replace-or-append a placement, then hold the live set to its cap.
+    /// `key` is stamped here, so a placement's identity is unique even when two
+    /// of them share an image and a `p=`.
+    ///
+    /// Never retires pixels: a placement of a filed image borrows them, and only
+    /// [`drop_data`](Self::drop_data) may decide they are gone — retiring here
+    /// would evict a texture that is about to be drawn again, once per repaint.
+    /// An anonymous placement (`i=` unset) owns its pixels, so dropping one is a
+    /// retirement.
+    /// Append a placement, or replace the one it names, then hold the live set to
+    /// its cap. `key` is stamped here, so a placement's identity is unique even
+    /// when two of them share an image and a `p=`.
+    ///
+    /// Never retires pixels: a placement of a filed image borrows them, and only
+    /// [`drop_data`](Self::drop_data) may decide they are gone — retiring here
+    /// would evict a texture that is about to be drawn again, once per repaint.
+    /// An anonymous placement (`i=` unset) owns its pixels, so dropping one is a
+    /// retirement.
+    fn push_placement(&mut self, mut img: PlacedImage, replace_existing: bool) {
+        // Same (id, placement) is the placement being redrawn — but only when the
+        // caller says so: an `a=p` with no `p=` adds another copy. An anonymous
+        // image (id 0) never matches, so each anonymous transmit is distinct.
+        // Matching on `key` is what makes the old snapshot unpaintable.
+        if replace_existing && img.id != 0 {
+            self.placed
+                .retain(|p| !(p.id == img.id && p.placement == img.placement));
+        }
+        if img.key == 0 {
+            self.next_key += 1;
+            img.key = self.next_key;
+        }
+        self.placed.push(img);
+        let overflow = self.placed.len().saturating_sub(MAX_IMAGES);
+        if overflow > 0 {
+            let retired = &mut self.retired;
+            for p in self.placed.drain(..overflow) {
+                if p.id == 0 && p.painted.load(Ordering::Acquire) {
+                    retired.push(p.data);
+                }
+            }
+        }
+    }
+
+    /// Remove every placement `pred` accepts; returns the image ids that lost
+    /// one. Removing a filed placement does not retire its pixels — they may
+    /// still be placed again, which is the point of the `a`/`i`/`p` selectors.
+    /// An anonymous placement owns its pixels, so it is retired here.
+    fn drop_placements(&mut self, pred: impl Fn(&PlacedImage) -> bool) -> Vec<u32> {
+        let mut removed = Vec::new();
+        let retired = &mut self.retired;
+        self.placed.retain(|p| {
+            let hit = pred(p);
+            if hit {
+                if p.id == 0 && p.painted.load(Ordering::Acquire) {
+                    retired.push(p.data.clone());
+                }
+                if p.id != 0 {
+                    removed.push(p.id);
+                }
+            }
+            !hit
+        });
+        removed
+    }
+
+    /// Forget one uploaded image, retiring its atlas tile and any placement that
+    /// was drawing it.
+    fn drop_data(&mut self, id: u32) {
+        let Some(stored) = self.data.remove(&id) else {
+            return;
+        };
+        self.order.retain(|&queued| queued != id);
+        self.data_bytes = self.data_bytes.saturating_sub(stored.bytes);
+        if stored.painted.load(Ordering::Acquire) {
+            self.retired.push(stored.render);
+        }
+        self.placed.retain(|p| p.id != id);
+    }
+
+    fn drop_all_data(&mut self) {
+        let ids: Vec<u32> = self.data.keys().copied().collect();
+        for id in ids {
+            self.drop_data(id);
+        }
+    }
+
+    /// Evict the oldest uploads until the store fits its count and byte budgets.
+    fn enforce_budget(&mut self) {
+        while self.data.len() > MAX_STORED_IMAGES || self.data_bytes > MAX_STORED_BYTES {
+            let Some(oldest) = self.order.front().copied() else {
+                break;
+            };
+            self.drop_data(oldest);
+        }
     }
 }
 
@@ -274,6 +645,25 @@ struct QueuedFrame {
     identity: FrameIdentity,
     replaceable: bool,
     sequence: u64,
+    /// Whether this transmission still gets to *place* itself. A placement-only
+    /// delete (`d=a`, `d=i`, `d=p`) that arrives while this frame is queued or
+    /// decoding removes the placement the sender just made, but not the image:
+    /// in stream order the delete came second, so the pixels are filed and the
+    /// placement is dropped. Cancelling the whole frame instead — the obvious
+    /// reading — loses the upload the sender expects to place again with `a=p`,
+    /// and dropping the delete instead leaves an image on screen that the sender
+    /// has just deleted, sitting there over whatever it paints next.
+    places: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InFlight {
+    sequence: u64,
+    identity: FrameIdentity,
+    /// Whether this frame still gets to place once it finishes decoding. See
+    /// [`QueuedFrame::places`] — the same question, asked of the frame the
+    /// worker is holding rather than one still in the queue.
+    places: bool,
 }
 
 #[derive(Default)]
@@ -281,8 +671,10 @@ struct InboxState {
     pending: VecDeque<QueuedFrame>,
     pending_bytes: usize,
     latest: Vec<(FrameIdentity, u64)>,
-    in_flight: Option<(u64, FrameIdentity)>,
+    in_flight: Option<InFlight>,
     cancelled_in_flight: Option<u64>,
+    /// Placements waiting for a particular upload to finish decoding.
+    deferred: Vec<(u64, Placement, i64, usize)>,
     next_sequence: u64,
     closed: bool,
 }
@@ -323,6 +715,7 @@ impl DecodeInbox {
                 && let Some(old) = state.pending.remove(index)
             {
                 state.pending_bytes = state.pending_bytes.saturating_sub(old.frame.img.data.len());
+                state.deferred.retain(|(seq, _, _, _)| *seq != old.sequence);
             }
             if let Some((_, latest)) = state
                 .latest
@@ -336,17 +729,20 @@ impl DecodeInbox {
         }
 
         state.pending_bytes = state.pending_bytes.saturating_add(frame.img.data.len());
+        let places = !frame.img.transmit_only;
         state.pending.push_back(QueuedFrame {
             frame,
             identity,
             replaceable,
             sequence,
+            places,
         });
         while state.pending.len() > MAX_PENDING_FRAMES
             || (state.pending.len() > 1 && state.pending_bytes > MAX_PENDING_BYTES)
         {
             if let Some(old) = state.pending.pop_front() {
                 state.pending_bytes = state.pending_bytes.saturating_sub(old.frame.img.data.len());
+                state.deferred.retain(|(seq, _, _, _)| *seq != old.sequence);
                 remove_latest_if(
                     &mut state.latest,
                     old.replaceable.then_some(old.identity),
@@ -362,26 +758,137 @@ impl DecodeInbox {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state
-            .latest
-            .retain(|(identity, _)| !identity.deleted_by(del));
-        if let Some((sequence, identity)) = state.in_flight
-            && identity.deleted_by(del)
+        // Two different things a delete does to an image: free its data, or
+        // remove only the placements drawn from it. Uppercase selectors free the
+        // data, so work queued towards that upload is dropped outright.
+        // Lowercase ones (`d=a`, `d=i`, `d=p`) keep the data — and a sender that
+        // owns its viewport deletes its placements on every repaint, expecting
+        // the upload to still be there for the `a=p` that follows — so a frame
+        // still queued or still decoding has to finish and be filed. But it must
+        // no longer *place*: in stream order the delete came second, and an image
+        // the sender just deleted that keeps painting would sit there over
+        // whatever the sender draws in its place.
+        let freed_ids: Vec<u32> = if del.target == b'P' {
+            state
+                .deferred
+                .iter()
+                .filter_map(|(_, placement, _, _)| {
+                    FrameIdentity {
+                        id: placement.id,
+                        placement: placement.placement,
+                    }
+                    .deleted_by(del)
+                    .then_some(placement.id)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        state.deferred.retain(|(_, placement, _, _)| {
+            !FrameIdentity {
+                id: placement.id,
+                placement: placement.placement,
+            }
+            .deleted_by(del)
+                && !freed_ids.contains(&placement.id)
+        });
+        let matches =
+            |identity: FrameIdentity| identity.deleted_by(del) || freed_ids.contains(&identity.id);
+        let frees_data = matches!(del.target, b'A' | b'I' | b'P');
+        if frees_data {
+            state.latest.retain(|(identity, _)| !matches(*identity));
+        }
+        if let Some(in_flight) = state.in_flight
+            && matches(in_flight.identity)
         {
-            state.cancelled_in_flight = Some(sequence);
+            if frees_data {
+                state.cancelled_in_flight = Some(in_flight.sequence);
+                state
+                    .deferred
+                    .retain(|(seq, _, _, _)| *seq != in_flight.sequence);
+            } else {
+                state.in_flight = Some(InFlight {
+                    places: false,
+                    ..in_flight
+                });
+            }
         }
         let mut kept = VecDeque::with_capacity(state.pending.len());
-        while let Some(queued) = state.pending.pop_front() {
-            if queued.identity.deleted_by(del) {
-                state.pending_bytes = state
-                    .pending_bytes
-                    .saturating_sub(queued.frame.img.data.len());
-            } else {
-                kept.push_back(queued);
+        while let Some(mut queued) = state.pending.pop_front() {
+            if matches(queued.identity) {
+                if frees_data {
+                    state.pending_bytes = state
+                        .pending_bytes
+                        .saturating_sub(queued.frame.img.data.len());
+                    state
+                        .deferred
+                        .retain(|(seq, _, _, _)| *seq != queued.sequence);
+                    remove_latest_if(
+                        &mut state.latest,
+                        queued.replaceable.then_some(queued.identity),
+                        queued.sequence,
+                    );
+                    continue;
+                }
+                queued.places = false;
             }
+            kept.push_back(queued);
         }
         state.pending = kept;
         store.delete(del);
+        for id in freed_ids {
+            store.delete(&ImageDelete {
+                target: b'I',
+                id,
+                placement: 0,
+            });
+        }
+    }
+
+    fn place(
+        &self,
+        placement: &Placement,
+        anchor_row: i64,
+        anchor_col: usize,
+        store: &ImageStore,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if placement.id == 0 {
+            return false;
+        }
+        let sequence = state
+            .pending
+            .iter()
+            .rev()
+            .find(|queued| queued.identity.id == placement.id)
+            .map(|queued| queued.sequence)
+            .or_else(|| {
+                state
+                    .in_flight
+                    .filter(|flight| {
+                        flight.identity.id == placement.id
+                            && state.cancelled_in_flight != Some(flight.sequence)
+                    })
+                    .map(|flight| flight.sequence)
+            });
+        if let Some(sequence) = sequence {
+            if placement.placement != 0 {
+                state.deferred.retain(|(seq, p, _, _)| {
+                    *seq != sequence || p.placement != placement.placement
+                });
+            }
+            if state.deferred.len() >= MAX_IMAGES {
+                state.deferred.remove(0);
+            }
+            state
+                .deferred
+                .push((sequence, *placement, anchor_row, anchor_col));
+            true
+        } else {
+            store.place_at(placement, anchor_row, anchor_col)
+        }
     }
 
     fn recv(&self) -> Option<QueuedFrame> {
@@ -393,7 +900,11 @@ impl DecodeInbox {
         state.pending_bytes = state
             .pending_bytes
             .saturating_sub(queued.frame.img.data.len());
-        state.in_flight = Some((queued.sequence, queued.identity));
+        state.in_flight = Some(InFlight {
+            sequence: queued.sequence,
+            identity: queued.identity,
+            places: queued.places,
+        });
         Some(queued)
     }
 
@@ -406,7 +917,24 @@ impl DecodeInbox {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
+        // The frame this call is finishing, as the inbox last saw it: a
+        // placement-only delete that arrived mid-decode is recorded there, not on
+        // the `queued` value, which left the queue before the delete happened.
+        let places = state
+            .in_flight
+            .filter(|in_flight| in_flight.sequence == queued.sequence)
+            .is_none_or(|in_flight| in_flight.places)
+            && queued.places;
         state.in_flight = None;
+        let mut deferred = Vec::new();
+        state.deferred.retain(|(sequence, placement, row, col)| {
+            if *sequence == queued.sequence {
+                deferred.push((*placement, *row, *col));
+                false
+            } else {
+                true
+            }
+        });
         if state.cancelled_in_flight == Some(queued.sequence) {
             state.cancelled_in_flight = None;
             remove_latest_if(
@@ -430,7 +958,7 @@ impl DecodeInbox {
             queued.sequence,
         );
         let (data, width_px, height_px) = decoded;
-        store.place(PlacedImage {
+        let placed = PlacedImage {
             data,
             anchor_row: queued.frame.anchor_row,
             anchor_col: queued.frame.anchor_col,
@@ -438,16 +966,36 @@ impl DecodeInbox {
             height_px,
             cols: queued.frame.img.cols,
             rows: queued.frame.img.rows,
+            src_x: queued.frame.img.src_x,
+            src_y: queued.frame.img.src_y,
+            src_w: queued.frame.img.src_w,
+            src_h: queued.frame.img.src_h,
+            cell_x: queued.frame.img.cell_x,
+            cell_y: queued.frame.img.cell_y,
+            z_index: queued.frame.img.z_index,
             id: queued.frame.img.id,
             placement: queued.frame.img.placement,
+            key: 0,
             painted: Arc::new(AtomicBool::new(false)),
-        });
-        true
+        };
+        if places {
+            store.place(placed);
+        } else {
+            store.file(placed);
+        }
+        let mut changed = places;
+        for (placement, row, col) in deferred {
+            changed |= store.place_at(&placement, row, col);
+        }
+        changed
     }
 
     fn discard(&self, queued: QueuedFrame) {
         if let Ok(mut state) = self.state.lock() {
             state.in_flight = None;
+            state
+                .deferred
+                .retain(|(seq, _, _, _)| *seq != queued.sequence);
             if state.cancelled_in_flight == Some(queued.sequence) {
                 state.cancelled_in_flight = None;
             }
@@ -515,6 +1063,8 @@ impl DecodeWorker {
     /// so the view repaints (a cloned `EventProxy::send_event(Wakeup)` in
     /// practice). The thread ends after the returned worker closes and drains
     /// its bounded inbox.
+    /// `store` is bound to a screen with `ImageStore::for_screen` before
+    /// spawning. Use one worker per screen to isolate pending operations too.
     pub fn spawn(store: ImageStore, wake: impl Fn() + Send + 'static) -> Self {
         Self::spawn_with_decoder(store, wake, decode)
     }
@@ -545,8 +1095,25 @@ impl DecodeWorker {
         self.inbox.submit(frame);
     }
 
+    /// Clear this worker's screen, including queued and decoding uploads.
+    /// Call when entering a fresh alternate screen.
+    pub fn clear_screen(&self) {
+        self.delete(&ImageDelete {
+            target: b'A',
+            id: 0,
+            placement: 0,
+        });
+    }
+
     pub fn delete(&self, del: &ImageDelete) {
         self.inbox.delete(del, &self.store);
+    }
+
+    /// Apply a placement immediately or defer it until its pending upload lands.
+    /// Returns whether it was placed or accepted for deferred placement.
+    pub fn place(&self, placement: &Placement, anchor_row: i64, anchor_col: usize) -> bool {
+        self.inbox
+            .place(placement, anchor_row, anchor_col, &self.store)
     }
 
     /// The decode loop blocks for the next already-coalesced frame. Replacement
@@ -639,16 +1206,11 @@ mod tests {
     /// way the daemon delivers one (base64-decoded, uncompressed).
     fn red_pixel() -> Image {
         Image {
-            id: 0,
-            number: 0,
-            placement: 0,
             width: 1,
             height: 1,
-            cols: 0,
-            rows: 0,
             data: vec![0xff, 0x00, 0x00, 0xff],
-            format: WireFormat::Rgba,
             compressed: false,
+            ..Image::default()
         }
     }
 
@@ -662,10 +1224,132 @@ mod tests {
             height_px: h,
             cols: 0,
             rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
             id,
             placement,
+            key: 0,
             painted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// An `a=p` placement of `image` at `cols`×`rows` cells.
+    fn placement(image: u32, placement: u32, cols: u32, rows: u32) -> Placement {
+        Placement {
+            id: image,
+            placement,
+            cols,
+            rows,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+        }
+    }
+
+    /// A placement with the given source size and crop rectangle. `source_blit`
+    /// reads only the numbers, so the pixels can be the cheapest available.
+    fn region(width_px: u32, height_px: u32, src: (u32, u32, u32, u32)) -> PlacedImage {
+        let mut img = red_pixel();
+        let (data, _, _) = decode(&mut img).unwrap();
+        PlacedImage {
+            data,
+            anchor_row: 0,
+            anchor_col: 0,
+            width_px,
+            height_px,
+            cols: 0,
+            rows: 0,
+            src_x: src.0,
+            src_y: src.1,
+            src_w: src.2,
+            src_h: src.3,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+            id: 1,
+            placement: 0,
+            key: 0,
+            painted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn f(p: Pixels) -> f32 {
+        p.into()
+    }
+
+    #[test]
+    fn an_uncropped_placement_fills_the_band() {
+        let band = size(px(1080.), px(1092.));
+        let (offset, blit) = region(256, 256, (0, 0, 0, 0)).source_blit(band);
+        assert_eq!(
+            (f(offset.x), f(offset.y)),
+            (0., 0.),
+            "nothing to offset back"
+        );
+        assert_eq!((f(blit.width), f(blit.height)), (1080., 1092.));
+    }
+
+    /// A scrolled image is cropped by `y=`/`h=` with `r=` shortened to match, so
+    /// the two axes must keep scaling by the same factor — otherwise every
+    /// scrolled picture is quietly squashed.
+    #[test]
+    fn a_scrolled_crop_keeps_the_aspect() {
+        // pi's own numbers for a 256px image at 60 cols, 26 rows, scrolled so
+        // rows 12..20 show in 8 rows. Logical cells of 9x21 at scale 2.
+        let band = size(px(540.), px(168.));
+        let (offset, blit) = region(256, 256, (0, 118, 0, 79)).source_blit(band);
+        let per_x = f(blit.width) / 256.;
+        let per_y = f(blit.height) / 256.;
+        assert!(
+            (per_x / per_y - 1.).abs() < 0.02,
+            "axes drifted apart: {per_x} vs {per_y}"
+        );
+        assert_eq!(f(blit.width), 540., "the band is still filled across");
+        assert!(
+            f(offset.y) < 0. && f(offset.y) > -f(blit.height),
+            "the source must be pushed up by the hidden rows, got {}",
+            f(offset.y)
+        );
+    }
+
+    /// An omitted `w=` is the rest of the image *from `x=`*, not the whole image.
+    /// Defaulting it to the full size used to put the origin outside the region
+    /// and clamp it away, so a horizontal scroll drew from the left edge.
+    #[test]
+    fn an_omitted_extent_is_the_rest_of_the_image_from_the_origin() {
+        let band = size(px(312.), px(312.));
+        let (offset, blit) = region(256, 256, (100, 0, 0, 0)).source_blit(band);
+        // 156 source pixels fill 312 band pixels: one source pixel is two.
+        assert_eq!((f(offset.x), f(blit.width)), (-200., 512.));
+        // And the same crop with `w=` given explicitly agrees with the default.
+        assert_eq!(
+            region(256, 256, (100, 0, 156, 256)).source_blit(band),
+            (offset, blit),
+            "the spec's default is the explicit form"
+        );
+    }
+
+    #[test]
+    fn a_region_outside_the_image_is_clamped_not_wrapped() {
+        let band = size(px(100.), px(100.));
+        let (offset, blit) = region(256, 256, (999, 999, 800, 800)).source_blit(band);
+        assert!(f(offset.x).is_finite() && f(offset.y).is_finite());
+        assert!(
+            f(blit.width) > 0. && f(blit.height) > 0.,
+            "no zero-sized divides"
+        );
+        // A crop that starts exactly at the far edge still has a one-pixel floor.
+        let (offset, blit) = region(256, 256, (256, 256, 0, 0)).source_blit(band);
+        assert!(f(blit.width) >= 100. && f(offset.x) <= -100.);
     }
 
     #[test]
@@ -784,14 +1468,14 @@ mod tests {
         }
         let _ = store.take_retired(); // drain the (none) from placement
         store.delete(&ImageDelete {
-            target: b'i',
+            target: b'I',
             id: 1,
             placement: 0,
         });
         assert_eq!(
             store.take_retired().len(),
             1,
-            "the deleted frame is retired"
+            "`d=I` frees the image, so its atlas tile is retired"
         );
         store.clear();
         assert_eq!(
@@ -799,6 +1483,207 @@ mod tests {
             1,
             "clear retires the survivor too"
         );
+    }
+
+    /// A sender that owns its viewport repaints like this: delete every
+    /// placement (`d=a`), rewrite the text, then place the image again (`a=p`).
+    /// The pixels must survive the delete, and the placement must not retire
+    /// them — that is the whole reason lowercase and uppercase selectors differ.
+    #[test]
+    fn placements_are_reusable_after_a_placement_only_delete() {
+        let store = ImageStore::new();
+        store.place(placed(7, 0));
+        let uploaded = store.snapshot().pop().unwrap();
+        assert!(store.claim_for_paint(&uploaded));
+        let _ = store.take_retired();
+
+        store.delete(&ImageDelete {
+            target: b'a',
+            id: 0,
+            placement: 0,
+        });
+        assert!(store.snapshot().is_empty(), "the placement is gone");
+        assert!(
+            store.take_retired().is_empty(),
+            "`d=a` keeps the pixels, so nothing is evicted from the atlas"
+        );
+
+        assert!(
+            store.place_at(&placement(7, 0, 4, 2), 12, 3),
+            "the upload is still there to place"
+        );
+        let again = store.snapshot();
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].anchor_row, again[0].anchor_col), (12, 3));
+        assert_eq!((again[0].cols, again[0].rows), (4, 2));
+        assert!(
+            Arc::ptr_eq(&again[0].data, &uploaded.data),
+            "placed from the stored pixels, not re-decoded"
+        );
+    }
+
+    #[test]
+    fn delete_all_frees_the_upload_so_a_placement_cannot_find_it() {
+        let store = ImageStore::new();
+        store.place(placed(7, 0));
+        store.delete(&ImageDelete {
+            target: b'A',
+            id: 0,
+            placement: 0,
+        });
+        assert!(
+            !store.place_at(&placement(7, 0, 2, 2), 0, 0),
+            "`d=A` freed the image; the sender has to transmit again"
+        );
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_second_placement_without_an_id_is_a_second_placement() {
+        // kitty lets one image be on screen more than once; a sender that wants a
+        // single copy deletes its placements first (`d=a`), which is what a
+        // repainting TUI does.
+        let store = ImageStore::new();
+        store.place(placed(7, 0));
+        assert!(store.place_at(&placement(7, 0, 4, 2), 1, 0));
+        assert!(store.place_at(&placement(7, 0, 4, 2), 9, 0));
+        let placed = store.snapshot();
+        assert_eq!(placed.len(), 3, "the transmission plus two placements");
+        assert_eq!(placed.last().unwrap().anchor_row, 9);
+    }
+
+    #[test]
+    fn a_named_placement_replaces_itself() {
+        let store = ImageStore::new();
+        store.place(placed(7, 0));
+        assert!(store.place_at(&placement(7, 1, 2, 1), 1, 0));
+        assert!(store.place_at(&placement(7, 1, 2, 1), 4, 0));
+        let placed = store.snapshot();
+        assert_eq!(placed.len(), 2, "the transmission and one named placement");
+        assert_eq!(placed.last().unwrap().anchor_row, 4);
+    }
+
+    #[test]
+    fn numbered_placements_of_one_image_coexist() {
+        let store = ImageStore::new();
+        store.place(placed(7, 0));
+        store.delete(&ImageDelete {
+            target: b'a',
+            id: 0,
+            placement: 0,
+        });
+        assert!(store.place_at(&placement(7, 1, 2, 1), 0, 0));
+        assert!(store.place_at(&placement(7, 2, 2, 1), 3, 0));
+        assert_eq!(
+            store.snapshot().len(),
+            2,
+            "distinct `p=` ids are distinct placements"
+        );
+        // And a delete scoped to one of them leaves the other alone.
+        store.delete(&ImageDelete {
+            target: b'p',
+            id: 0,
+            placement: 1,
+        });
+        let left = store.snapshot();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].placement, 2);
+    }
+
+    #[test]
+    fn a_placement_of_an_unknown_id_is_refused() {
+        let store = ImageStore::new();
+        assert!(!store.place_at(&placement(99, 0, 2, 1), 0, 0));
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[test]
+    fn oversized_named_uploads_are_rejected_without_evicting_other_images() {
+        let store = ImageStore::new();
+        store.place(placed(1, 0));
+        let original = store.snapshot().pop().unwrap();
+        assert!(store.claim_for_paint(&original));
+
+        // These dimensions exercise byte accounting without allocating 64 MiB.
+        let mut oversized = placed(2, 0);
+        oversized.width_px = 4096;
+        oversized.height_px = 4097;
+        store.place(oversized.clone());
+        assert_eq!(store.snapshot().len(), 1);
+        assert!(store.place_at(&placement(1, 0, 1, 1), 0, 0));
+        assert!(!store.place_at(&placement(2, 0, 1, 1), 0, 0));
+        store.file(oversized);
+        assert!(!store.place_at(&placement(2, 0, 1, 1), 0, 0));
+        assert!(store.take_retired().is_empty());
+        let released = store.take_for_release();
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &original.data));
+    }
+
+    #[test]
+    fn oversized_replacement_retires_old_pixels_and_leaves_no_placement() {
+        for file_only in [false, true] {
+            let store = ImageStore::new();
+            store.place(placed(7, 1));
+            let original = store.snapshot().pop().unwrap();
+            assert!(store.claim_for_paint(&original));
+            let mut oversized = placed(7, 1);
+            oversized.width_px = 4096;
+            oversized.height_px = 4097;
+            if file_only {
+                store.file(oversized);
+            } else {
+                store.place(oversized);
+            }
+            assert!(store.snapshot().is_empty());
+            assert!(!store.claim_for_paint(&original));
+            assert!(!store.place_at(&placement(7, 0, 1, 1), 0, 0));
+            let retired = store.take_retired();
+            assert_eq!(retired.len(), 1);
+            assert!(Arc::ptr_eq(&retired[0], &original.data));
+            assert!(store.take_for_release().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_image_at_the_byte_budget_can_be_placed_again_and_released() {
+        let store = ImageStore::new();
+        let mut image = placed(9, 0);
+        image.width_px = 4096;
+        image.height_px = 4096;
+        store.place(image);
+        let original = store.snapshot().pop().unwrap();
+        assert!(store.claim_for_paint(&original));
+        assert!(store.place_at(&placement(9, 0, 1, 1), 0, 0));
+        let released = store.take_for_release();
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &original.data));
+    }
+
+    #[test]
+    fn the_byte_budget_evicts_the_oldest_uploads() {
+        let store = ImageStore::new();
+        // 1024×2048 RGBA is 8 MiB by the store's accounting, so eight fit in
+        // the 64 MiB budget and the ninth sheds the oldest.
+        let big = |id: u32| {
+            let mut img = placed(id, 0);
+            img.width_px = 1024;
+            img.height_px = 2048;
+            img
+        };
+        for id in 1..=8 {
+            store.place(big(id));
+        }
+        assert_eq!(store.snapshot().len(), 8);
+        store.place(big(9));
+        let left = store.snapshot();
+        assert_eq!(left.len(), 8, "the budget holds");
+        assert!(!left.iter().any(|p| p.id == 1), "the oldest went first");
+        assert!(
+            !store.place_at(&placement(1, 0, 1, 1), 0, 0),
+            "an evicted upload can no longer be placed"
+        );
+        assert!(store.place_at(&placement(9, 0, 1, 1), 0, 0));
     }
 
     #[test]
@@ -860,6 +1745,81 @@ mod tests {
             id,
             placement: 0,
         }
+    }
+
+    #[test]
+    fn screens_isolate_uploads_and_reclaim_both_atlases() {
+        let store = ImageStore::new();
+        let primary = store.for_screen(false);
+        let alternate = store.for_screen(true);
+        primary.place(placed(7, 0));
+        alternate.place(placed(7, 0));
+        let main_image = primary.snapshot().pop().unwrap();
+        let alt_image = alternate.snapshot().pop().unwrap();
+        assert!(primary.claim_for_paint(&main_image));
+        assert!(alternate.claim_for_paint(&alt_image));
+        alternate.clear_screen();
+        assert!(alternate.snapshot().is_empty());
+        assert_eq!(primary.snapshot().len(), 1);
+        assert_eq!(store.take_retired().len(), 1);
+        assert_eq!(store.take_for_release().len(), 1);
+    }
+
+    #[test]
+    fn screen_workers_keep_in_flight_uploads_on_their_screen() {
+        use std::sync::Barrier;
+        let store = ImageStore::new();
+        let primary = store.for_screen(false);
+        let alternate = store.for_screen(true);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let main_worker = DecodeWorker::spawn_with_decoder(primary.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                entered.wait();
+                release.wait();
+                decode(img)
+            }
+        });
+        let alt_worker = DecodeWorker::spawn(alternate.clone(), || {});
+        main_worker.submit(frame(7));
+        entered.wait();
+        alt_worker.submit(frame(7));
+        drop(alt_worker);
+        assert_eq!(alternate.snapshot().len(), 1);
+        assert!(primary.snapshot().is_empty());
+        release.wait();
+        drop(main_worker);
+        assert_eq!(primary.snapshot().len(), 1);
+        assert_eq!(alternate.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn clearing_alternate_cancels_in_flight_and_preserves_primary() {
+        use std::sync::Barrier;
+        let store = ImageStore::new();
+        let primary = store.for_screen(false);
+        let alternate = store.for_screen(true);
+        primary.place(placed(7, 0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = DecodeWorker::spawn_with_decoder(alternate.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                entered.wait();
+                release.wait();
+                decode(img)
+            }
+        });
+        worker.submit(frame(7));
+        entered.wait();
+        worker.clear_screen();
+        release.wait();
+        drop(worker);
+        assert!(alternate.snapshot().is_empty());
+        assert_eq!(primary.snapshot().len(), 1);
     }
 
     /// The worker decodes off-thread and places what it receives. A single frame
@@ -1035,6 +1995,326 @@ mod tests {
             placed[0].anchor_row, 42,
             "the pre-delete decode must not overwrite its retransmission"
         );
+    }
+
+    /// A sender that owns its viewport deletes its placements on every repaint
+    /// and then places the image again. When that delete lands while the upload
+    /// is still decoding, the upload must not be thrown away — the sender thinks
+    /// it has already uploaded and will only ever place it — but it must not be
+    /// drawn either, because in stream order the delete came second. Drawing it
+    /// anyway leaves an image the sender has deleted painted over whatever it
+    /// draws in its place, which is what this used to do.
+    #[test]
+    fn a_placement_only_delete_stops_an_in_flight_upload_from_placing() {
+        use std::sync::Barrier;
+
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                entered.wait();
+                release.wait();
+                decode(img)
+            }
+        });
+
+        worker.submit(frame(7));
+        entered.wait();
+        worker.delete(&ImageDelete {
+            target: b'a',
+            id: 0,
+            placement: 0,
+        });
+        assert!(
+            !store.place_at(&placement(7, 0, 4, 2), 0, 0),
+            "the pixels are still decoding, so there is nothing to place yet"
+        );
+        release.wait();
+        drop(worker);
+
+        assert!(
+            store.snapshot().is_empty(),
+            "the delete is the later command, so nothing may be drawn"
+        );
+        assert!(
+            store.place_at(&placement(7, 0, 4, 2), 5, 0),
+            "the upload was still filed, so the sender's next a=p finds it"
+        );
+        let placed = store.snapshot();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].anchor_row, 5);
+    }
+
+    /// The same delete arriving while one upload is decoding and another is
+    /// still queued: neither may place, both must be filed.
+    #[test]
+    fn a_placement_only_delete_marks_queued_and_in_flight_frames_alike() {
+        use std::sync::Barrier;
+
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let blocked = Arc::new(AtomicBool::new(false));
+        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            let blocked = blocked.clone();
+            move |img| {
+                if !blocked.swap(true, Ordering::SeqCst) {
+                    entered.wait();
+                    release.wait();
+                }
+                decode(img)
+            }
+        });
+
+        worker.submit(frame(7));
+        entered.wait();
+        worker.submit(frame(8));
+        worker.delete(&ImageDelete {
+            target: b'a',
+            id: 0,
+            placement: 0,
+        });
+        release.wait();
+        drop(worker);
+
+        assert!(
+            store.snapshot().is_empty(),
+            "neither the decoding frame nor the queued one may place"
+        );
+        assert!(store.place_at(&placement(7, 0, 2, 1), 0, 0));
+        assert!(store.place_at(&placement(8, 0, 2, 1), 3, 0));
+        assert_eq!(store.snapshot().len(), 2, "both uploads survived");
+    }
+
+    #[test]
+    fn pi_repaint_during_png_decode_places_the_uploaded_image() {
+        use std::sync::Barrier;
+        use tty7_core::core::kitty_graphics::{Event, GraphicsParser};
+
+        // Pi 1.7's encodeKitty and deleteAllKittyPlacements output, with a
+        // one-pixel PNG. Run the commands through the daemon frame format too.
+        let mut parser = GraphicsParser::new();
+        let Some(Event::Image(image)) = parser.feed(b"Ga=T,f=100,q=2,c=2,r=1,i=7;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==") else {
+            panic!("expected Pi's PNG upload");
+        };
+        let image = Image::decode_frame_owned(image.encode_frame()).unwrap();
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                entered.wait();
+                release.wait();
+                decode(img)
+            }
+        });
+        worker.submit(PendingFrame {
+            img: image,
+            anchor_row: 0,
+            anchor_col: 0,
+        });
+        entered.wait();
+        let Some(Event::Delete(control)) = parser.feed(b"Ga=d,d=a,q=2") else {
+            panic!("expected Pi's placement deletion");
+        };
+        worker.delete(&ImageDelete::from_control(&control));
+        let Some(Event::Place(placement)) = parser.feed(b"Ga=p,i=7,c=2,r=1,q=2") else {
+            panic!("expected Pi's replacement");
+        };
+        assert!(worker.place(&placement, 3, 4));
+        release.wait();
+        drop(worker);
+        let images = store.snapshot();
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].anchor_row, images[0].anchor_col), (3, 4));
+        assert_eq!((images[0].cols, images[0].rows), (2, 1));
+    }
+
+    #[test]
+    fn transmit_only_survives_the_wire_and_waits_for_a_placement() {
+        use tty7_core::core::kitty_graphics::{Event, GraphicsParser};
+
+        let Some(Event::Image(image)) =
+            GraphicsParser::new().feed(b"Ga=t,f=32,s=1,v=1,i=7;/wAA/w==")
+        else {
+            panic!("expected an upload");
+        };
+        let image = Image::decode_frame_owned(image.encode_frame()).unwrap();
+        let store = ImageStore::new();
+        let worker = DecodeWorker::spawn(store.clone(), || {});
+        worker.submit(PendingFrame {
+            img: image,
+            anchor_row: 0,
+            anchor_col: 0,
+        });
+        drop(worker);
+        assert!(store.snapshot().is_empty(), "a=t must not draw");
+        assert!(store.place_at(&placement(7, 0, 2, 1), 3, 0));
+        assert_eq!(store.snapshot()[0].anchor_row, 3);
+    }
+
+    /// An uppercase delete does throw the upload away, in-flight included: the
+    /// sender freed the image, so there is nothing left for a placement to find.
+    #[test]
+    fn a_freeing_delete_discards_an_in_flight_upload() {
+        use std::sync::Barrier;
+
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                entered.wait();
+                release.wait();
+                decode(img)
+            }
+        });
+
+        worker.submit(frame(7));
+        entered.wait();
+        worker.delete(&delete_id(7));
+        release.wait();
+        drop(worker);
+
+        assert!(store.snapshot().is_empty());
+        assert!(
+            !store.place_at(&placement(7, 0, 2, 1), 0, 0),
+            "the image was freed, so its pixels must not be filed after it"
+        );
+    }
+
+    #[test]
+    fn pending_placements_follow_deletes_and_wake_after_decode() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let worker = DecodeWorker::spawn_with_decoder(
+            store.clone(),
+            {
+                let wakes = wakes.clone();
+                move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            {
+                let entered = entered.clone();
+                let release = release.clone();
+                move |img| {
+                    entered.wait();
+                    release.wait();
+                    decode(img)
+                }
+            },
+        );
+        worker.submit(frame(7));
+        entered.wait();
+        worker.delete(&ImageDelete {
+            target: b'a',
+            id: 0,
+            placement: 0,
+        });
+        assert!(worker.place(&placement(7, 1, 4, 2), 5, 6));
+        worker.delete(&ImageDelete {
+            target: b'p',
+            id: 7,
+            placement: 1,
+        });
+        assert!(worker.place(&placement(7, 2, 3, 1), 8, 9));
+        release.wait();
+        drop(worker);
+        let images = store.snapshot();
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            (
+                images[0].placement,
+                images[0].anchor_row,
+                images[0].anchor_col
+            ),
+            (2, 8, 9)
+        );
+        assert_eq!((images[0].cols, images[0].rows), (3, 1));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn freeing_a_deferred_placement_discards_the_pending_upload() {
+        use std::sync::Barrier;
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                entered.wait();
+                release.wait();
+                decode(img)
+            }
+        });
+        worker.submit(frame(7));
+        entered.wait();
+        assert!(worker.place(&placement(7, 2, 1, 1), 0, 0));
+        worker.delete(&ImageDelete {
+            target: b'P',
+            id: 7,
+            placement: 2,
+        });
+        assert!(!worker.place(&placement(7, 3, 1, 1), 0, 0));
+        release.wait();
+        drop(worker);
+        assert!(store.snapshot().is_empty());
+        assert!(!store.place_at(&placement(7, 0, 1, 1), 0, 0));
+    }
+
+    #[test]
+    fn placements_wait_for_the_latest_queued_upload() {
+        use std::sync::Barrier;
+        let store = ImageStore::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let blocked = Arc::new(AtomicBool::new(false));
+        let worker = DecodeWorker::spawn_with_decoder(store.clone(), || {}, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |img| {
+                if !blocked.swap(true, Ordering::SeqCst) {
+                    entered.wait();
+                    release.wait();
+                }
+                decode(img)
+            }
+        });
+        worker.submit(frame(1));
+        entered.wait();
+        worker.submit(frame(7));
+        assert!(worker.place(&placement(7, 1, 1, 1), 1, 0));
+        let mut replacement = frame(7);
+        replacement.anchor_row = 4;
+        worker.submit(replacement);
+        assert!(worker.place(&placement(7, 2, 1, 1), 8, 0));
+        assert!(worker.place(&placement(7, 0, 1, 1), 9, 0));
+        release.wait();
+        drop(worker);
+        let images = store.snapshot();
+        let rows: Vec<_> = images
+            .iter()
+            .filter(|img| img.id == 7)
+            .map(|img| img.anchor_row)
+            .collect();
+        assert_eq!(rows, vec![4, 8, 9]);
     }
 
     /// Distinct ids are independent placements — coalescing is per id, so two

@@ -952,9 +952,8 @@ impl RemoteTerminal {
             let mut term = self.term.lock();
             term.reset_state();
         }
-        // The grid was just reset, so every image anchor now points nowhere.
-        // Drop them; the daemon does not replay out-of-band image frames, so a
-        // browser redraws on its next transmit (see issue #213's reattach note).
+        // The grid was reset, so its old image anchors are invalid. Clear the
+        // stores before the daemon rebuilds them from the replay stream.
         self.images.clear();
 
         let quit = Arc::new(AtomicBool::new(false));
@@ -1284,12 +1283,20 @@ impl RemoteTerminal {
                 // + BGRA swap + placement; the reader only captures the grid
                 // anchor and hands off the still-compressed frame. Dropped when
                 // the loop ends, which joins the thread.
-                let image_decoder = {
+                let primary_decoder = {
                     let proxy = proxy.clone();
-                    crate::terminal::images::DecodeWorker::spawn(images.clone(), move || {
+                    crate::terminal::images::DecodeWorker::spawn(images.for_screen(false), move || {
                         proxy.send_event(AlacEvent::Wakeup);
                     })
                 };
+                let alternate_decoder = {
+                    let proxy = proxy.clone();
+                    crate::terminal::images::DecodeWorker::spawn(images.for_screen(true), move || {
+                        proxy.send_event(AlacEvent::Wakeup);
+                    })
+                };
+                let mut image_modes = TerminalModes::new();
+                let mut graphics_snapshot = false;
                 let mut scratch = vec![0u8; 256 * 1024];
 
                 let trace = std::env::var("TTY7_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -1571,6 +1578,9 @@ impl RemoteTerminal {
                                 // A replayed `?996n` was answered long ago,
                                 // but the theme may have flipped while the pane
                                 // was detached, so say what it is now.
+                                advance_image_screen(&mut image_modes, &bytes, || {
+                                    alternate_decoder.clear_screen();
+                                });
                                 super::color_scheme::fold(&mut modes, &bytes, &color_scheme_updates);
                                 modes.take_queries();
                                 report_scheme = true;
@@ -1595,6 +1605,9 @@ impl RemoteTerminal {
                                 // time, and that report would be discounted.
                                 awaiting_replay = false;
                                 replaying_state = false;
+                                advance_image_screen(&mut image_modes, &bytes, || {
+                                    alternate_decoder.clear_screen();
+                                });
                                 super::color_scheme::fold(&mut modes, &bytes, &color_scheme_updates);
                                 if std::mem::take(&mut report_scheme)
                                     && modes.is_on(COLOR_SCHEME_UPDATES)
@@ -1620,6 +1633,12 @@ impl RemoteTerminal {
                             // scrolling.
                             DaemonMsg::Image(frame) => {
                                 flush_batch!();
+                                // Replay seeds name their screen in the wire header;
+                                // ordinary transmissions follow the active screen.
+                                let alternate = image_frame_alternate(
+                                    &frame,
+                                    image_modes.is_on(tty7_core::core::term_modes::ALT_SCREEN),
+                                );
                                 if let Some(img) =
                                     tty7_core::core::kitty_graphics::Image::decode_frame_owned(
                                         frame,
@@ -1631,27 +1650,98 @@ impl RemoteTerminal {
                                     // at this position, not wherever the cursor has
                                     // scrolled to by the time inflate finishes.
                                     let (anchor_row, anchor_col) = {
-                                        use alacritty_terminal::grid::Dimensions as _;
-                                        let term = term.lock();
+                                        let mut term = term.lock();
                                         if quit.load(Ordering::SeqCst) {
                                             return;
                                         }
-                                        let grid = term.grid();
-                                        let row = grid.history_size() as i64
-                                            - grid.display_offset() as i64
-                                            + i64::from(grid.cursor.point.line.0);
-                                        (row, grid.cursor.point.column.0)
+                                        image_anchor(&mut processor, &mut term)
                                     };
                                     // Hand off without blocking the reader: the
                                     // worker inflates, swaps, places, and wakes the
                                     // view. Stale frames coalesce away there.
-                                    image_decoder.submit(
-                                        crate::terminal::images::PendingFrame {
-                                            img,
-                                            anchor_row,
-                                            anchor_col,
-                                        },
-                                    );
+                                    let image_decoder = if alternate {
+                                        &alternate_decoder
+                                    } else {
+                                        &primary_decoder
+                                    };
+                                    let pending = crate::terminal::images::PendingFrame {
+                                        img, anchor_row, anchor_col,
+                                    };
+                                    if graphics_snapshot {
+                                        images.for_screen(alternate).apply_snapshot_image(pending);
+                                    } else {
+                                        image_decoder.submit(pending);
+                                    }
+                                }
+                            }
+                            DaemonMsg::GraphicsReset => {
+                                flush_batch!();
+                                primary_decoder.clear_screen();
+                                alternate_decoder.clear_screen();
+                                graphics_snapshot = true;
+                                proxy.send_event(AlacEvent::Wakeup);
+                            }
+                            DaemonMsg::GraphicsEnd => {
+                                flush_batch!();
+                                graphics_snapshot = false;
+                                proxy.send_event(AlacEvent::Wakeup);
+                            }
+                            DaemonMsg::GraphicsAnchor { alt, row, col, image, frame } => {
+                                flush_batch!();
+                                // Alacritty exposes only the active grid. Alternate
+                                // has no history; when primary is inactive its history
+                                // is unavailable, so its anchors use zero history.
+                                let history = {
+                                    use alacritty_terminal::grid::Dimensions as _;
+                                    let term = term.lock();
+                                    if !alt && !term.mode().contains(TermMode::ALT_SCREEN) {
+                                        term.grid().history_size() as i64
+                                    } else { 0 }
+                                };
+                                let anchor_row = history.saturating_add(row);
+                                let store = images.for_screen(alt);
+                                if image {
+                                    if let Some(img) = tty7_core::core::kitty_graphics::Image::decode_frame_owned(frame) {
+                                        store.apply_snapshot_image(crate::terminal::images::PendingFrame {
+                                            img, anchor_row, anchor_col: col as usize,
+                                        });
+                                    }
+                                } else if let Some(placement) = tty7_core::core::kitty_graphics::Placement::decode_frame(&frame) {
+                                    store.place_at(&placement, anchor_row, col as usize);
+                                }
+                                proxy.send_event(AlacEvent::Wakeup);
+                            }
+                            // An `a=p` placement of an image the client already
+                            // holds. Geometry only — the pixels are in the store —
+                            // so it costs the wire a few dozen bytes per repaint.
+                            // The anchor is read off the grid exactly as for a
+                            // transmission: the placement lands at the cursor cell
+                            // the command arrived on. An id this client no longer
+                            // holds (an upload from before it attached) is refused
+                            // by the store and the sender's next re-transmit cures
+                            // it.
+                            DaemonMsg::PlaceImage(frame) => {
+                                flush_batch!();
+                                if let Some(placement) =
+                                    tty7_core::core::kitty_graphics::Placement::decode_frame(
+                                        &frame,
+                                    )
+                                {
+                                    let (anchor_row, anchor_col) = {
+                                        let mut term = term.lock();
+                                        if quit.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        image_anchor(&mut processor, &mut term)
+                                    };
+                                    let image_decoder = if image_modes.is_on(tty7_core::core::term_modes::ALT_SCREEN) {
+                                        &alternate_decoder
+                                    } else {
+                                        &primary_decoder
+                                    };
+                                    if image_decoder.place(&placement, anchor_row, anchor_col) {
+                                        proxy.send_event(AlacEvent::Wakeup);
+                                    }
                                 }
                             }
                             // An `a=d` delete, lifted out the same way. Order with
@@ -1664,6 +1754,11 @@ impl RemoteTerminal {
                                 if let Some(del) =
                                     tty7_core::core::kitty_graphics::ImageDelete::decode(&sel)
                                 {
+                                    let image_decoder = if image_modes.is_on(tty7_core::core::term_modes::ALT_SCREEN) {
+                                        &alternate_decoder
+                                    } else {
+                                        &primary_decoder
+                                    };
                                     image_decoder.delete(&del);
                                     proxy.send_event(AlacEvent::Wakeup);
                                 }
@@ -1740,6 +1835,9 @@ impl RemoteTerminal {
                                     let resets = stale_mode_resets(*term.mode());
                                     if !resets.is_empty() {
                                         processor.advance(&mut *term, &resets);
+                                        advance_image_screen(&mut image_modes, &resets, || {
+                                            alternate_decoder.clear_screen();
+                                        });
                                     }
                                     // Nothing in front of the shell could have
                                     // negotiated kitty keyboard flags, so they
@@ -3885,6 +3983,394 @@ fn feed_grid<T: EventListener>(
     }
     drop(grid);
     Some(waited)
+}
+
+/// Track each screen transition in stream order, including multiple switches in
+/// one frame and sequences split across frames. Only these final bytes can
+/// change ALT_SCREEN (CSI h/l or RIS); the parser handles all other context.
+fn advance_image_screen(modes: &mut TerminalModes, bytes: &[u8], mut enter: impl FnMut()) {
+    use tty7_core::core::term_modes::ALT_SCREEN;
+    let mut start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if !matches!(byte, b'h' | b'l' | b'c') {
+            continue;
+        }
+        let was_alt = modes.is_on(ALT_SCREEN);
+        modes.feed(&bytes[start..=i]);
+        if !was_alt && modes.is_on(ALT_SCREEN) {
+            enter();
+        }
+        start = i + 1;
+    }
+    modes.feed(&bytes[start..]);
+    modes.take_queries();
+}
+
+/// Apply the synchronized prefix before reading an out-of-band image anchor.
+/// Restart buffering while holding the grid lock so subsequent output remains
+/// synchronized until the sender's end marker (or the normal sync timeout).
+/// The applied prefix can become visible before that marker, since the image
+/// store and VTE's buffered grid do not share an atomic frame.
+fn image_anchor<T: EventListener>(
+    processor: &mut ansi::Processor,
+    term: &mut Term<T>,
+) -> (i64, usize) {
+    use alacritty_terminal::grid::Dimensions as _;
+    if processor.sync_timeout().sync_timeout().is_some() {
+        processor.stop_sync(term);
+        processor.advance(term, b"\x1b[?2026h");
+    }
+    let grid = term.grid();
+    let row = grid.history_size() as i64 - grid.display_offset() as i64
+        + i64::from(grid.cursor.point.line.0);
+    (row, grid.cursor.point.column.0)
+}
+
+/// Select the destination of an image frame before the owned decoder consumes it.
+fn image_frame_alternate(frame: &[u8], active_alternate: bool) -> bool {
+    match frame.get(57).copied().unwrap_or(0) & 0x0c {
+        0x04 => false,
+        0x08 => true,
+        _ => active_alternate,
+    }
+}
+
+#[cfg(test)]
+mod image_anchor_tests {
+    use super::replay_tests::socket_pair;
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use std::io::Write as _;
+    use tty7_core::core::kitty_graphics::{Event, GraphicsParser};
+
+    #[test]
+    fn graphics_snapshot_socket_preserves_seed_order_and_live_delete() {
+        use tty7_core::core::kitty_graphics::ImageDelete;
+        crate::core::config::pin_test_config_dir();
+        let (client, mut daemon) = socket_pair();
+        let terminal = RemoteTerminal::from_stream_with(client, TermSize::new(20, 10), Vec::new(), PtySource::Raw).unwrap();
+        let mut parser = GraphicsParser::new();
+        let Some(Event::Image(seed)) = parser.feed(b"Ga=t,f=32,s=1,v=1,i=1;/wAA/w==") else { panic!("seed") };
+        let Some(Event::Place(place)) = parser.feed(b"Ga=p,i=1,p=1,c=1,r=1") else { panic!("placement") };
+        let mut messages = vec![DaemonMsg::GraphicsReset];
+        for id in 1..=6 {
+            let mut seed = seed.clone();
+            seed.id = id;
+            let mut frame = seed.encode_frame();
+            frame[57] |= 0x04;
+            messages.push(DaemonMsg::Image(frame));
+            let mut place = place;
+            place.id = id;
+            messages.push(DaemonMsg::GraphicsAnchor { alt: false, row: id as i64 - 3, col: id, image: false, frame: place.encode_frame() });
+        }
+        let mut alt_seed = seed.clone();
+        alt_seed.id = 20;
+        let mut frame = alt_seed.encode_frame();
+        frame[57] |= 0x08;
+        messages.push(DaemonMsg::Image(frame));
+        let mut alt_place = place;
+        alt_place.id = 20;
+        messages.push(DaemonMsg::GraphicsAnchor { alt: true, row: -1, col: 9, image: false, frame: alt_place.encode_frame() });
+        let mut anonymous = seed.clone();
+        anonymous.id = 0;
+        anonymous.transmit_only = false;
+        messages.push(DaemonMsg::GraphicsAnchor { alt: true, row: 2, col: 3, image: true, frame: anonymous.encode_frame() });
+        messages.push(DaemonMsg::GraphicsEnd);
+        messages.push(DaemonMsg::DeleteImage(ImageDelete { target: b'I', id: 1, placement: 0 }.encode()));
+        let mut wire = Vec::new();
+        for msg in messages { msg.encode(&mut wire).unwrap(); }
+        daemon.write_all(&wire).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let primary = terminal.images.for_screen(false).snapshot();
+            let alternate = terminal.images.for_screen(true).snapshot();
+            if primary.len() == 5 && primary.iter().any(|p| p.id == 6) && primary.iter().all(|p| p.id != 1) && alternate.len() == 2 {
+                for image in primary {
+                    assert_eq!(image.anchor_row, image.id as i64 - 3);
+                    assert_eq!(image.anchor_col, image.id as usize);
+                }
+                let named = alternate.iter().find(|p| p.id == 20).unwrap();
+                let anonymous = alternate.iter().find(|p| p.id == 0).unwrap();
+                assert_eq!((named.anchor_row, named.anchor_col), (-1, 9));
+                assert_eq!((anonymous.anchor_row, anonymous.anchor_col), (2, 3));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "snapshot or live delete timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn replay_seed_targets_screen_independent_of_active_screen() {
+        let mut frame = vec![0; 58];
+        for active in [false, true] {
+            frame[57] = 0x02 | 0x04;
+            assert!(!image_frame_alternate(&frame, active));
+            frame[57] = 0x02 | 0x08;
+            assert!(image_frame_alternate(&frame, active));
+            frame[57] = 0x03;
+            assert_eq!(image_frame_alternate(&frame, active), active);
+        }
+        assert!(image_frame_alternate(&[], true));
+    }
+
+    #[test]
+    fn image_boundary_applies_prefix_and_keeps_suffix_synchronized() {
+        let mut term = Term::new(Config::default(), &TermSize::new(20, 10), VoidListener);
+        let mut processor = ansi::Processor::new();
+        processor.advance(&mut term, b"\x1b[?2026h\x1b[4;6H");
+        assert_eq!(image_anchor(&mut processor, &mut term), (3, 5));
+        assert!(processor.sync_timeout().sync_timeout().is_some());
+        processor.advance(&mut term, b"\x1b[7;9H");
+        assert_eq!(
+            (
+                term.grid().cursor.point.line.0,
+                term.grid().cursor.point.column.0
+            ),
+            (3, 5)
+        );
+        assert_eq!(image_anchor(&mut processor, &mut term), (6, 8));
+        processor.advance(&mut term, b"\x1b[2;3H\x1b[?2026l");
+        assert!(processor.sync_timeout().sync_timeout().is_none());
+        assert_eq!(
+            (
+                term.grid().cursor.point.line.0,
+                term.grid().cursor.point.column.0
+            ),
+            (1, 2)
+        );
+        assert_eq!(image_anchor(&mut processor, &mut term), (1, 2));
+        assert!(processor.sync_timeout().sync_timeout().is_none());
+    }
+
+    #[test]
+    fn image_screen_tracker_observes_each_transition_across_chunks() {
+        use tty7_core::core::term_modes::ALT_SCREEN;
+        let mut modes = TerminalModes::new();
+        let mut entries = 0;
+        for chunk in [
+            &b"\x1b[?104"[..],
+            &b"9h\x1b[?1049h\x1b[?1049l\x1b[?1049h"[..],
+            &b"\x1b]0;\x1b[?1049l\x07"[..],
+        ] {
+            advance_image_screen(&mut modes, chunk, || entries += 1);
+        }
+        assert_eq!(entries, 2);
+        assert!(modes.is_on(ALT_SCREEN));
+    }
+
+    #[test]
+    fn prompt_recovery_keeps_image_screen_in_sync() {
+        use tty7_core::core::term_modes::ALT_SCREEN;
+        let mut modes = TerminalModes::new();
+        let mut term = Term::new(Config::default(), &TermSize::new(20, 10), VoidListener);
+        let mut processor: ansi::Processor = ansi::Processor::new();
+        let mut entries = 0;
+        let enter_alt = b"\x1b[?1049h";
+        processor.advance(&mut term, enter_alt);
+        advance_image_screen(&mut modes, enter_alt, || entries += 1);
+        assert!(modes.is_on(ALT_SCREEN));
+
+        let resets = stale_mode_resets(*term.mode());
+        processor.advance(&mut term, &resets);
+        advance_image_screen(&mut modes, &resets, || entries += 1);
+        assert!(!term.mode().contains(TermMode::ALT_SCREEN));
+        assert!(!modes.is_on(ALT_SCREEN));
+
+        processor.advance(&mut term, enter_alt);
+        advance_image_screen(&mut modes, enter_alt, || entries += 1);
+        assert_eq!(entries, 2, "re-entering clears the alternate image store");
+    }
+
+    #[test]
+    fn primary_replay_seed_can_be_placed_after_leaving_alternate_screen() {
+        crate::core::config::pin_test_config_dir();
+        let (client, mut daemon) = socket_pair();
+        let terminal = RemoteTerminal::from_stream_with(
+            client,
+            TermSize::new(20, 10),
+            Vec::new(),
+            PtySource::Raw,
+        )
+        .unwrap();
+        let mut parser = GraphicsParser::new();
+        let Some(Event::Image(seed)) = parser.feed(b"Ga=t,f=32,s=1,v=1,i=17;/wAA/w==") else {
+            panic!("image")
+        };
+        let Some(Event::Place(place)) = parser.feed(b"Ga=p,i=17,p=1,c=1,r=1") else {
+            panic!("placement")
+        };
+        let mut frame = seed.encode_frame();
+        frame[57] |= 0x04;
+        let mut wire = Vec::new();
+        for msg in [
+            DaemonMsg::Snapshot(b"\x1b[?1049h".to_vec()),
+            DaemonMsg::Image(frame),
+            DaemonMsg::Output(b"\x1b[?1049l".to_vec()),
+            DaemonMsg::PlaceImage(place.encode_frame()),
+        ] {
+            msg.encode(&mut wire).unwrap();
+        }
+        daemon.write_all(&wire).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while terminal.images.for_screen(false).snapshot().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "seed placement timed out"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(terminal.images.for_screen(false).snapshot()[0].id, 17);
+        assert!(terminal.images.for_screen(true).snapshot().is_empty());
+    }
+
+    #[test]
+    fn graphics_follow_screen_across_snapshot_and_round_trip() {
+        use tty7_core::core::kitty_graphics::ImageDelete;
+        crate::core::config::pin_test_config_dir();
+        let (client, mut daemon) = socket_pair();
+        let terminal = RemoteTerminal::from_stream_with(
+            client,
+            TermSize::new(20, 10),
+            Vec::new(),
+            PtySource::Raw,
+        )
+        .unwrap();
+        let mut parser = GraphicsParser::new();
+        let Some(Event::Image(primary)) =
+            parser.feed(b"Ga=T,f=32,s=1,v=1,i=7,p=1,c=1,r=1;/wAA/w==")
+        else {
+            panic!("image")
+        };
+        let Some(Event::Image(alternate)) =
+            parser.feed(b"Ga=T,f=32,s=1,v=1,i=8,p=1,c=1,r=1;/wAA/w==")
+        else {
+            panic!("image")
+        };
+        let Some(Event::Place(place)) = parser.feed(b"Ga=p,i=7,p=2,c=1,r=1") else {
+            panic!("placement")
+        };
+        let send = |daemon: &mut crate::daemon::transport::Stream, messages: Vec<DaemonMsg>| {
+            let mut wire = Vec::new();
+            for msg in messages {
+                msg.encode(&mut wire).unwrap();
+            }
+            daemon.write_all(&wire).unwrap();
+        };
+        let wait = |predicate: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !predicate() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "reader or decoder timed out"
+                );
+                std::thread::yield_now();
+            }
+        };
+        send(&mut daemon, vec![DaemonMsg::Image(primary.encode_frame())]);
+        wait(&|| terminal.images.for_screen(false).snapshot().len() == 1);
+        send(
+            &mut daemon,
+            vec![
+                DaemonMsg::Snapshot(b"\x1b[?104".to_vec()),
+                DaemonMsg::Snapshot(b"9h".to_vec()),
+                DaemonMsg::PlaceImage(place.encode_frame()),
+                DaemonMsg::Image(alternate.encode_frame()),
+            ],
+        );
+        wait(&|| terminal.images.for_screen(true).snapshot().len() == 1);
+        assert_eq!(terminal.images.for_screen(true).snapshot()[0].id, 8);
+        assert_eq!(terminal.images.for_screen(false).snapshot().len(), 1);
+
+        // Exit and re-enter in one synchronized Output. A new image must
+        // replace the old alternate screen's contents without touching primary.
+        send(
+            &mut daemon,
+            vec![
+                DaemonMsg::Output(b"\x1b[?2026h\x1b[?1049l\x1b[?1049h".to_vec()),
+                DaemonMsg::Image(primary.encode_frame()),
+            ],
+        );
+        wait(&|| {
+            let images = terminal.images.for_screen(true).snapshot();
+            images.iter().any(|image| image.id == 7)
+        });
+        let images = terminal.images.for_screen(true).snapshot();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, 7);
+        assert_eq!(terminal.images.for_screen(false).snapshot().len(), 1);
+
+        send(
+            &mut daemon,
+            vec![
+                DaemonMsg::PlaceImage(place.encode_frame()),
+                DaemonMsg::DeleteImage(
+                    ImageDelete {
+                        target: b'A',
+                        id: 0,
+                        placement: 0,
+                    }
+                    .encode(),
+                ),
+                DaemonMsg::Output(b"\x1b[?1049l\x1b[?2026l".to_vec()),
+                DaemonMsg::PlaceImage(place.encode_frame()),
+            ],
+        );
+        wait(&|| terminal.images.for_screen(false).snapshot().len() == 2);
+        assert!(terminal.images.for_screen(true).snapshot().is_empty());
+        assert_eq!(terminal.images.for_screen(false).snapshot().len(), 2);
+    }
+
+    #[test]
+    fn synchronized_image_and_placement_use_their_stream_positions() {
+        crate::core::config::pin_test_config_dir();
+        let (client, mut daemon) = socket_pair();
+        let terminal = RemoteTerminal::from_stream_with(
+            client,
+            TermSize::new(20, 10),
+            Vec::new(),
+            PtySource::Raw,
+        )
+        .unwrap();
+        let mut parser = GraphicsParser::new();
+        let Some(Event::Image(image)) = parser.feed(b"Ga=T,f=32,s=1,v=1,i=7,p=1,c=1,r=1;/wAA/w==")
+        else {
+            panic!("expected image");
+        };
+        let Some(Event::Place(placement)) = parser.feed(b"Ga=p,i=7,p=2,c=1,r=1") else {
+            panic!("expected placement");
+        };
+        let mut wire = Vec::new();
+        for msg in [
+            DaemonMsg::Output(b"\x1b[?2026h\x1b[4;6H".to_vec()),
+            DaemonMsg::Image(image.encode_frame()),
+            DaemonMsg::Output(b"\x1b[7;9H".to_vec()),
+            DaemonMsg::PlaceImage(placement.encode_frame()),
+            DaemonMsg::Output(b"\x1b[2;3H!\x1b[?2026l".to_vec()),
+        ] {
+            msg.encode(&mut wire).unwrap();
+        }
+        daemon.write_all(&wire).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let images = terminal.images.snapshot();
+            let painted = terminal.term.lock().grid()[alacritty_terminal::index::Line(1)]
+                [alacritty_terminal::index::Column(2)]
+            .c == '!';
+            if images.len() == 2 && painted {
+                let first = images.iter().find(|p| p.placement == 1).unwrap();
+                let second = images.iter().find(|p| p.placement == 2).unwrap();
+                assert_eq!((first.anchor_row, first.anchor_col), (3, 5));
+                assert_eq!((second.anchor_row, second.anchor_col), (6, 8));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader or image decoder did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
 }
 
 fn alacritty_cursor_style(style: ConfigCursorStyle) -> CursorStyle {

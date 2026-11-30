@@ -16,8 +16,8 @@
 //! parser never has to chew through it.
 //!
 //! Scope: this handles the subset the wire actually carries in practice
-//! (transmit-and-display, query, delete). Which transmission media we accept
-//! depends on where the pane lives:
+//! (transmit-and-display, transmit, place, query, delete). Which transmission
+//! media we accept depends on where the pane lives:
 //!
 //! - Direct (`t=d`, base64 inline) is always honored — it is the only medium
 //!   that survives tty7's socket + SSH topology.
@@ -428,8 +428,11 @@ pub enum Segment {
     /// A file/shm transmission the daemon must resolve into pixels before
     /// forwarding (local panes only). See [`MediumTransfer`].
     ImageFromMedium(MediumTransfer),
-    /// A delete to forward out-of-band.
+    /// An `a=d` delete to forward out-of-band.
     Delete(ImageDelete),
+    /// An `a=p` placement to forward out-of-band; the client resolves the id
+    /// against the pixels it already holds.
+    Place(Placement),
 }
 
 impl From<Event> for Segment {
@@ -439,6 +442,7 @@ impl From<Event> for Segment {
             Event::Image(img) => Segment::Image(img),
             Event::ImageFromMedium(t) => Segment::ImageFromMedium(t),
             Event::Delete(c) => Segment::Delete(ImageDelete::from_control(&c)),
+            Event::Place(p) => Segment::Place(p),
         }
     }
 }
@@ -529,6 +533,23 @@ pub struct Control {
     pub offset: u32,
     /// `S=` — number of bytes to read from a file/shm object (0 = to end).
     pub size: u32,
+    /// `x=` — source rect origin, in image pixels. Only meaningful when the
+    /// command also places (a `c=`/`r=` span or a placement): a sender that
+    /// scrolls a tall image crops it to the visible band rather than letting the
+    /// terminal draw past the row it anchored at.
+    pub src_x: u32,
+    /// `y=` — source rect origin, in image pixels.
+    pub src_y: u32,
+    /// `w=` — source rect width, in image pixels (0 = to the right edge).
+    pub src_w: u32,
+    /// `h=` — source rect height, in image pixels (0 = to the bottom edge).
+    pub src_h: u32,
+    /// `X=` — placement offset within its first cell, in screen pixels.
+    pub cell_x: i32,
+    /// `Y=` — placement offset within its first cell, in screen pixels.
+    pub cell_y: i32,
+    /// `z=` — stacking order, higher paints on top; negative is legal.
+    pub z_index: i32,
 }
 
 impl Default for Control {
@@ -551,6 +572,13 @@ impl Default for Control {
             quiet: 0,
             offset: 0,
             size: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
         }
     }
 }
@@ -617,6 +645,16 @@ impl Control {
                 b"q" => c.quiet = num().min(u8::MAX as u32) as u8,
                 b"O" => c.offset = num(),
                 b"S" => c.size = num(),
+                // Lowercase `x`/`y`/`w`/`h` address the *source* image; uppercase
+                // `X`/`Y` offset the placement inside its first cell. Distinct
+                // keys, so they can't share an arm.
+                b"x" => c.src_x = num(),
+                b"y" => c.src_y = num(),
+                b"w" => c.src_w = num(),
+                b"h" => c.src_h = num(),
+                b"X" => c.cell_x = parse_i32(val),
+                b"Y" => c.cell_y = parse_i32(val),
+                b"z" => c.z_index = parse_i32(val),
                 _ => {} // unknown key: ignore
             }
         }
@@ -633,6 +671,25 @@ fn parse_u32(bytes: &[u8]) -> u32 {
         n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
     }
     n
+}
+
+/// Signed control values (`X`, `Y`, `z`): an optional leading `-`, then digits.
+/// Clamped to the `i32` range rather than wrapping, so a wild value can't turn
+/// into its opposite.
+fn parse_i32(bytes: &[u8]) -> i32 {
+    let (negative, digits) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, bytes),
+    };
+    let mut n: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        n = (n.saturating_mul(10) + i64::from(b - b'0')).min(i64::from(i32::MAX));
+    }
+    let n = n as i32;
+    if negative { -n } else { n }
 }
 
 /// The `;`-separated data section of a `_G` command (may be empty).
@@ -664,6 +721,20 @@ pub struct Image {
     /// Requested display span in cells (0 = derive from pixels / cell size).
     pub cols: u32,
     pub rows: u32,
+    /// Placement geometry the command carries: the source rect shown (`x`, `y`,
+    /// `w`, `h`), the sub-cell offset (`X`, `Y`) and the stacking order (`z`).
+    ///
+    /// A transmission with `a=T` is also a *placement*, and it can carry all of this — a
+    /// sender that has to redraw a scrolled image (pi on a resize) emits `a=T`
+    /// with a source rect rather than `a=p`, because the pixels travel with the
+    /// placement. Zero `w`/`h` mean "to the edge", as everywhere else.
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cell_x: i32,
+    pub cell_y: i32,
+    pub z_index: i32,
     /// The base64-decoded payload: zlib-compressed pixels when [`compressed`],
     /// otherwise raw pixels ([`WireFormat::Rgb`]/[`WireFormat::Rgba`]) or an
     /// encoded PNG file ([`WireFormat::Png`]).
@@ -673,6 +744,35 @@ pub struct Image {
     pub format: WireFormat,
     /// Whether [`data`](Image::data) is still zlib-compressed (`o=z`).
     pub compressed: bool,
+    /// True for `a=t` (upload only); false for `a=T` (upload and display).
+    pub transmit_only: bool,
+}
+
+impl Default for Image {
+    /// The protocol's own defaults — `f=32` (RGBA), no ids, no data, no crop, no
+    /// offset, no stacking order: the shape most senders leave the geometry in.
+    fn default() -> Self {
+        Self {
+            id: 0,
+            number: 0,
+            placement: 0,
+            width: 0,
+            height: 0,
+            cols: 0,
+            rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+            data: Vec::new(),
+            format: WireFormat::Rgba,
+            compressed: false,
+            transmit_only: false,
+        }
+    }
 }
 
 impl Image {
@@ -764,10 +864,13 @@ impl Image {
     }
 
     /// Encode for the daemon→client [`crate::daemon::protocol::DaemonMsg::Image`]
-    /// frame: a fixed 30-byte header carrying the metadata, then the raw `data`
+    /// frame: a fixed 58-byte header carrying the metadata, then the raw `data`
     /// bytes appended verbatim. A JSON envelope would base64-inflate the pixel
     /// payload ~1.33×; this keeps it byte-for-byte, which matters at video frame
-    /// rates. See [`decode_frame`](Image::decode_frame).
+    /// rates. The final header byte uses bit 0 for compression and bit 1 for
+    /// upload-only; legacy frames use only bit 0. Old clients treat any nonzero
+    /// byte as compression and cannot interpret upload-only frames correctly.
+    /// See [`decode_frame`](Image::decode_frame).
     pub fn encode_frame(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN + self.data.len());
         out.extend_from_slice(&self.id.to_le_bytes());
@@ -777,12 +880,23 @@ impl Image {
         out.extend_from_slice(&self.height.to_le_bytes());
         out.extend_from_slice(&self.cols.to_le_bytes());
         out.extend_from_slice(&self.rows.to_le_bytes());
+        for word in [
+            self.src_x,
+            self.src_y,
+            self.src_w,
+            self.src_h,
+            self.cell_x as u32,
+            self.cell_y as u32,
+            self.z_index as u32,
+        ] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
         out.push(match self.format {
             WireFormat::Rgb => 24,
             WireFormat::Rgba => 32,
             WireFormat::Png => 100,
         });
-        out.push(u8::from(self.compressed));
+        out.push(u8::from(self.compressed) | (u8::from(self.transmit_only) << 1));
         out.extend_from_slice(&self.data);
         out
     }
@@ -793,7 +907,7 @@ impl Image {
             return None;
         }
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-        let format = match bytes[28] {
+        let format = match bytes[HEADER_LEN - 2] {
             24 => WireFormat::Rgb,
             100 => WireFormat::Png,
             _ => WireFormat::Rgba,
@@ -806,8 +920,16 @@ impl Image {
             height: u32_at(16),
             cols: u32_at(20),
             rows: u32_at(24),
+            src_x: u32_at(28),
+            src_y: u32_at(32),
+            src_w: u32_at(36),
+            src_h: u32_at(40),
+            cell_x: u32_at(44) as i32,
+            cell_y: u32_at(48) as i32,
+            z_index: u32_at(52) as i32,
             format,
-            compressed: bytes[29] != 0,
+            compressed: bytes[HEADER_LEN - 1] & 1 != 0,
+            transmit_only: bytes[HEADER_LEN - 1] & 2 != 0,
             data: bytes[HEADER_LEN..].to_vec(),
         })
     }
@@ -816,7 +938,7 @@ impl Image {
     /// reusing its allocation for the pixel payload instead of copying the tail
     /// into a fresh `Vec`. The client owns the frame `Vec` straight off the
     /// socket, and the pixels are the overwhelming majority of it (a ~26 MiB
-    /// RGBA frame behind a 30-byte header), so draining the header in place turns
+    /// RGBA frame behind a 58-byte header), so draining the header in place turns
     /// a full-frame copy into a cheap front shift. Behaviourally identical to
     /// `decode_frame` — same header parse, same fields.
     pub fn decode_frame_owned(mut frame: Vec<u8>) -> Option<Self> {
@@ -831,12 +953,20 @@ impl Image {
         let height = u32_at(16);
         let cols = u32_at(20);
         let rows = u32_at(24);
-        let format = match frame[28] {
+        let src_x = u32_at(28);
+        let src_y = u32_at(32);
+        let src_w = u32_at(36);
+        let src_h = u32_at(40);
+        let cell_x = u32_at(44) as i32;
+        let cell_y = u32_at(48) as i32;
+        let z_index = u32_at(52) as i32;
+        let format = match frame[HEADER_LEN - 2] {
             24 => WireFormat::Rgb,
             100 => WireFormat::Png,
             _ => WireFormat::Rgba,
         };
-        let compressed = frame[29] != 0;
+        let compressed = frame[HEADER_LEN - 1] & 1 != 0;
+        let transmit_only = frame[HEADER_LEN - 1] & 2 != 0;
         // Reuse the socket buffer as the pixel buffer: drop the header off the
         // front rather than allocating a new `Vec` for `frame[HEADER_LEN..]`.
         frame.drain(..HEADER_LEN);
@@ -848,16 +978,24 @@ impl Image {
             height,
             cols,
             rows,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            cell_x,
+            cell_y,
+            z_index,
             format,
             compressed,
+            transmit_only,
             data: frame,
         })
     }
 }
 
-/// Byte length of the [`Image::encode_frame`] header: seven `u32` fields, then
-/// the format and compression bytes.
-const HEADER_LEN: usize = 7 * 4 + 1 + 1;
+/// Byte length of the [`Image::encode_frame`] header: fourteen `u32` fields,
+/// then the format and compression bytes.
+const HEADER_LEN: usize = 14 * 4 + 1 + 1;
 
 impl MediumTransfer {
     /// Resolve the referenced bytes into an [`Image`] by reading the file or
@@ -888,9 +1026,17 @@ impl MediumTransfer {
             height: self.height,
             cols: self.cols,
             rows: self.rows,
+            src_x: self.src_x,
+            src_y: self.src_y,
+            src_w: self.src_w,
+            src_h: self.src_h,
+            cell_x: self.cell_x,
+            cell_y: self.cell_y,
+            z_index: self.z_index,
             data,
             format: self.format,
             compressed: self.compressed,
+            transmit_only: self.transmit_only,
         })
     }
 
@@ -1060,8 +1206,13 @@ fn shm_name_is_wellformed(name: &[u8]) -> bool {
 /// A delete request distilled from an `a=d` command, in the compact form the
 /// daemon forwards to the client's image store. The full kitty delete grammar is
 /// rich (by id, by placement, by cell, by z-index, …); the client only needs the
-/// target selector plus the id/placement it may scope to, which is all any sender
-/// tty7 targets — most often `d=A` (delete everything) — actually uses.
+/// target selector plus the id/placement it may scope to.
+///
+/// Case matters, and not only for the image *data*: lowercase `a` removes the
+/// visible placements while keeping the uploaded pixels, which is exactly how a
+/// TUI that owns its viewport repaints (pi deletes every placement, rewrites the
+/// text, then re-places). Uppercase `A` frees the pixels too. The client's store
+/// models both, so a `d=a` must not be collapsed into a `d=A`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDelete {
     /// The `d=` selector byte (e.g. `A`/`a` = all, `i` = by id, `p` = by
@@ -1104,6 +1255,107 @@ impl ImageDelete {
     }
 }
 
+/// An `a=p` placement: where to draw an image transmitted by an *earlier*
+/// command. Geometry only — no pixels ride with it, which is the whole point:
+/// a sender that uploads once and then re-places on every repaint (pi, and any
+/// TUI that owns its viewport) pays tens of bytes per repaint instead of
+/// re-sending a full frame.
+///
+/// The daemon retains a bounded copy of uploads for replay. The client attaches
+/// this compact geometry frame to its decoded pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// `i=` — the image to place. `0` means the command named an image by
+    /// number (`I=`) or nothing at all; tty7 stores images by id, so those
+    /// can't be resolved and are dropped.
+    pub id: u32,
+    /// `p=` — placement id (0 = the image's single placement).
+    pub placement: u32,
+    /// `c=` — columns the placement spans (0 = derive from pixels).
+    pub cols: u32,
+    /// `r=` — rows the placement spans (0 = derive from pixels).
+    pub rows: u32,
+    /// Source rect in image pixels: `x`, `y`, `w`, `h`. A zero width/height
+    /// means "to the edge", per the spec.
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    /// `X`/`Y` — offset inside the first cell, in screen pixels.
+    pub cell_x: i32,
+    pub cell_y: i32,
+    /// `z=` — stacking order.
+    pub z_index: i32,
+}
+
+impl Placement {
+    /// Build from a parsed `a=p` control list, or `None` when it names no image
+    /// tty7 could have stored (anonymous, or by number only).
+    pub fn from_control(c: &Control) -> Option<Self> {
+        if c.id == 0 {
+            return None;
+        }
+        Some(Self {
+            id: c.id,
+            placement: c.placement,
+            cols: c.cols,
+            rows: c.rows,
+            src_x: c.src_x,
+            src_y: c.src_y,
+            src_w: c.src_w,
+            src_h: c.src_h,
+            cell_x: c.cell_x,
+            cell_y: c.cell_y,
+            z_index: c.z_index,
+        })
+    }
+
+    /// A fixed 11-word frame: the fields above, little-endian. The signed ones
+    /// keep their bit pattern, so the client's `from_le_bytes` round-trips them.
+    pub fn encode_frame(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PLACEMENT_HEADER_LEN);
+        for word in [
+            self.id,
+            self.placement,
+            self.cols,
+            self.rows,
+            self.src_x,
+            self.src_y,
+            self.src_w,
+            self.src_h,
+            self.cell_x as u32,
+            self.cell_y as u32,
+            self.z_index as u32,
+        ] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode_frame(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < PLACEMENT_HEADER_LEN {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Some(Self {
+            id: u32_at(0),
+            placement: u32_at(4),
+            cols: u32_at(8),
+            rows: u32_at(12),
+            src_x: u32_at(16),
+            src_y: u32_at(20),
+            src_w: u32_at(24),
+            src_h: u32_at(28),
+            cell_x: u32_at(32) as i32,
+            cell_y: u32_at(36) as i32,
+            z_index: u32_at(40) as i32,
+        })
+    }
+}
+
+/// Byte length of [`Placement::encode_frame`]: eleven `u32` fields.
+const PLACEMENT_HEADER_LEN: usize = 11 * 4;
+
 /// What a fed command turned into. Query/Delete carry no pixels; the caller
 /// writes the query reply back to the PTY and applies deletes to its store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1122,6 +1374,8 @@ pub enum Event {
     ImageFromMedium(MediumTransfer),
     /// An `a=d` delete request.
     Delete(Control),
+    /// An `a=p` placement of an image transmitted earlier.
+    Place(Placement),
 }
 
 /// A file/shm transmission the daemon must resolve into pixels. The `name` is
@@ -1143,10 +1397,22 @@ pub struct MediumTransfer {
     pub height: u32,
     pub cols: u32,
     pub rows: u32,
+    /// The placement geometry the command carried — see [`Image`]'s fields of
+    /// the same names. An `a=T` file/shm transmission is also a placement, so a sender
+    /// that crops what it sends (pi on a resize) keeps working through this path.
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cell_x: i32,
+    pub cell_y: i32,
+    pub z_index: i32,
     pub format: WireFormat,
     /// Whether the referenced bytes are zlib-compressed (`o=z`). A sender that
     /// picks shm/file for speed sends raw pixels, but honor the flag regardless.
     pub compressed: bool,
+    /// True when the sender requested `a=t` without displaying the image.
+    pub transmit_only: bool,
 }
 
 /// State for reassembling a chunked (`m=1`) direct transmission. Kitty
@@ -1217,14 +1483,10 @@ impl GraphicsParser {
             Action::Query => self.query_reply(&control),
             Action::Delete => Some(Event::Delete(control)),
             Action::TransmitAndDisplay | Action::Transmit => self.accept_chunk(control, data),
-            // `a=p` places an image transmitted by an *earlier* command, which
-            // needs the stored-image table this parser deliberately doesn't
-            // keep. Routing it through `accept_chunk` would emit an `Image` with
-            // an empty payload — a frame the client can only throw away — so
-            // drop it here instead. Senders that split transmit from placement
-            // get nothing; `a=T` (the shape every sender tty7 targets uses)
-            // is unaffected.
-            Action::Display => None,
+            // `a=p` places an image transmitted by an *earlier* command. The
+            // pixels live in the client's store, so this carries geometry only
+            // and costs the wire nothing per repaint (see [`Placement`]).
+            Action::Display => Placement::from_control(&control).map(Event::Place),
             // An action we don't handle, with nothing in flight: drop it.
             Action::Other => None,
         }
@@ -1285,8 +1547,16 @@ impl GraphicsParser {
                 height: control.height,
                 cols: control.cols,
                 rows: control.rows,
+                src_x: control.src_x,
+                src_y: control.src_y,
+                src_w: control.src_w,
+                src_h: control.src_h,
+                cell_x: control.cell_x,
+                cell_y: control.cell_y,
+                z_index: control.z_index,
                 format: control.format,
                 compressed: control.compressed,
+                transmit_only: control.action == Action::Transmit,
             }));
         }
 
@@ -1300,9 +1570,17 @@ impl GraphicsParser {
             height: control.height,
             cols: control.cols,
             rows: control.rows,
+            src_x: control.src_x,
+            src_y: control.src_y,
+            src_w: control.src_w,
+            src_h: control.src_h,
+            cell_x: control.cell_x,
+            cell_y: control.cell_y,
+            z_index: control.z_index,
             data,
             format: control.format,
             compressed: control.compressed,
+            transmit_only: control.action == Action::Transmit,
         }))
     }
 
@@ -1553,6 +1831,81 @@ mod tests {
     }
 
     #[test]
+    fn control_parses_the_crop_and_offset_keys() {
+        // The shape pi sends when it re-places a partially scrolled image: a
+        // source rect (`x`/`y`/`w`/`h`) plus the cell span it should fill.
+        let c =
+            Control::parse(b"Ga=p,i=7,c=40,r=6,x=0,y=128,w=800,h=192,X=2,Y=-3,z=-1,q=2").unwrap();
+        assert_eq!(c.action, Action::Display);
+        assert_eq!(c.id, 7);
+        assert_eq!((c.cols, c.rows), (40, 6));
+        assert_eq!((c.src_x, c.src_y, c.src_w, c.src_h), (0, 128, 800, 192));
+        assert_eq!((c.cell_x, c.cell_y), (2, -3));
+        assert_eq!(c.z_index, -1);
+        // Uppercase `X` is the cell offset, lowercase `x` the source origin —
+        // one key can't stand in for the other.
+        let c = Control::parse(b"Ga=p,i=7,x=5,X=6,y=7,Y=8;").unwrap();
+        assert_eq!((c.src_x, c.cell_x), (5, 6));
+        assert_eq!((c.src_y, c.cell_y), (7, 8));
+    }
+
+    #[test]
+    fn a_placement_command_becomes_geometry_only() {
+        let mut p = GraphicsParser::new();
+        let ev = p
+            .feed(b"Ga=p,i=7,c=40,r=6,y=128,h=192,q=2")
+            .expect("a placement is an event");
+        let placement = match ev {
+            Event::Place(placement) => placement,
+            other => panic!("expected a placement, got {other:?}"),
+        };
+        assert_eq!(placement.id, 7);
+        assert_eq!((placement.cols, placement.rows), (40, 6));
+        assert_eq!((placement.src_y, placement.src_h), (128, 192));
+    }
+
+    #[test]
+    fn a_placement_that_names_no_stored_image_is_dropped() {
+        // Anonymous (no `i=`) and by-number (`I=`) ids can't be looked up in a
+        // store keyed on ids, so there is nothing to place.
+        let mut p = GraphicsParser::new();
+        assert_eq!(p.feed(b"Ga=p,c=4,r=2"), None);
+        assert_eq!(p.feed(b"Ga=p,I=9,c=4,r=2"), None);
+    }
+
+    #[test]
+    fn a_placement_frame_round_trips() {
+        let p = Placement {
+            id: 7,
+            placement: 3,
+            cols: 40,
+            rows: 6,
+            src_x: 1,
+            src_y: 128,
+            src_w: 800,
+            src_h: 192,
+            cell_x: 2,
+            cell_y: -3,
+            z_index: -1,
+        };
+        assert_eq!(Placement::decode_frame(&p.encode_frame()), Some(p));
+    }
+
+    #[test]
+    fn a_placement_reaches_the_client_as_a_segment() {
+        let mut s = GraphicsSniffer::new();
+        let segs = match s.sniff(b"\x1b_Ga=p,i=7,c=4,r=2\x1b\\") {
+            Sniffed::Segments(segs) => segs,
+            Sniffed::Plain(_) => panic!("graphics present"),
+        };
+        assert!(
+            matches!(&segs[0], Segment::Place(p) if p.id == 7 && p.cols == 4),
+            "got {:?}",
+            segs[0]
+        );
+    }
+
+    #[test]
     fn query_reply_refuses_shm_file_on_remote_pane() {
         // The default parser is non-local (the SSH-safe posture): direct is
         // honored, file/shm are refused so the sender falls back to inline.
@@ -1651,8 +2004,16 @@ mod tests {
             height: 1,
             cols: 0,
             rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
             format: WireFormat::Rgba,
             compressed: false,
+            transmit_only: false,
         };
         let img = t.resolve().expect("resolve temp file");
         assert_eq!(img.data, rgba);
@@ -1675,8 +2036,16 @@ mod tests {
             height: 1,
             cols: 0,
             rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
             format: WireFormat::Rgba,
             compressed: false,
+            transmit_only: false,
         }
     }
 
@@ -1774,8 +2143,8 @@ mod tests {
             // Zeros deflate to a few KB, so the payload on the wire stays tiny,
             // which is the whole point of the attack.
             data: miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; MAX_IMAGE_BYTES + 1], 6),
-            format: WireFormat::Rgba,
             compressed: true,
+            ..Image::default()
         };
         assert!(
             img.decoded_len().unwrap() > MAX_IMAGE_BYTES,
@@ -1850,12 +2219,17 @@ mod tests {
     }
 
     #[test]
-    fn a_place_only_command_emits_nothing_rather_than_an_empty_image() {
-        // `a=p` places an image transmitted earlier, which needs a stored-image
-        // table this parser doesn't keep. It used to fall through the chunk
-        // accumulator and emit an `Image` with no payload.
+    fn a_place_only_command_becomes_a_placement_not_an_empty_image() {
+        // `a=p` places an image transmitted earlier. It used to fall through the
+        // chunk accumulator and emit an `Image` with no payload; now it is
+        // geometry for a store that already holds the pixels.
         let mut p = GraphicsParser::new_local(true);
-        assert_eq!(p.feed(b"Ga=p,i=42,p=1;"), None);
+        let placement = match p.feed(b"Ga=p,i=42,p=1,c=4,r=2;") {
+            Some(Event::Place(placement)) => placement,
+            other => panic!("expected a placement, got {other:?}"),
+        };
+        assert_eq!((placement.id, placement.placement), (42, 1));
+        assert_eq!((placement.cols, placement.rows), (4, 2));
     }
 
     #[test]
@@ -1920,6 +2294,66 @@ mod tests {
     }
 
     #[test]
+    fn transmit_action_survives_chunking_and_wire_decoders() {
+        for (action, upload_only) in [("a=t,", true), ("a=T,", false), ("", true)] {
+            for compressed in [false, true] {
+                let pixels = [1, 2, 3, 4];
+                let payload = if compressed {
+                    miniz_oxide::deflate::compress_to_vec_zlib(&pixels, 1)
+                } else {
+                    pixels.to_vec()
+                };
+                let b64 = BASE64.encode(payload);
+                let first = format!(
+                    "G{action}f=32,s=1,v=1,i=7,{}m=1;{}",
+                    if compressed { "o=z," } else { "" },
+                    &b64[..4]
+                );
+                let last = format!("Gm=0;{}", &b64[4..]);
+                let mut parser = GraphicsParser::new();
+                assert_eq!(parser.feed(first.as_bytes()), None);
+                let Some(Event::Image(image)) = parser.feed(last.as_bytes()) else {
+                    panic!("expected image");
+                };
+                assert_eq!(image.transmit_only, upload_only);
+                assert_eq!(image.compressed, compressed);
+                let frame = image.encode_frame();
+                assert_eq!(
+                    frame[HEADER_LEN - 1],
+                    u8::from(compressed) | (u8::from(upload_only) << 1)
+                );
+                assert_eq!(Image::decode_frame(&frame), Some(image.clone()));
+                assert_eq!(Image::decode_frame_owned(frame), Some(image.clone()));
+                assert_eq!(image.to_rgba8().unwrap(), pixels);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn indirect_upload_only_survives_resolution_and_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixels");
+        std::fs::write(&path, [1, 2, 3, 4]).unwrap();
+        let name = BASE64.encode(path.as_os_str().as_encoded_bytes());
+        for (action, upload_only) in [("t", true), ("T", false)] {
+            let command = format!("Ga={action},t=f,s=1,v=1,i=7;{name}");
+            let Some(Event::ImageFromMedium(transfer)) =
+                GraphicsParser::new_local(true).feed(command.as_bytes())
+            else {
+                panic!("expected medium transfer");
+            };
+            assert_eq!(transfer.transmit_only, upload_only);
+            let image = transfer.resolve().unwrap();
+            assert_eq!(image.transmit_only, upload_only);
+            assert_eq!(image.data, [1, 2, 3, 4]);
+            let frame = image.encode_frame();
+            assert_eq!(Image::decode_frame(&frame), Some(image.clone()));
+            assert_eq!(Image::decode_frame_owned(frame), Some(image));
+        }
+    }
+
+    #[test]
     fn rgb_transmission_is_expanded_to_opaque_rgba() {
         let rgb = [0x10u8, 0x20, 0x30]; // one pixel
         let b64 = BASE64.encode(rgb);
@@ -1968,8 +2402,8 @@ mod tests {
             cols: 80,
             rows: 24,
             data: vec![1, 2, 3, 4, 5, 6, 7],
-            format: WireFormat::Rgba,
             compressed: true,
+            ..Image::default()
         };
         let frame = img.encode_frame();
         // Header + payload, payload byte-identical (no base64 inflation).
@@ -1994,6 +2428,7 @@ mod tests {
             data: vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
             format: WireFormat::Rgb,
             compressed: true,
+            ..Image::default()
         };
         let frame = img.encode_frame();
         assert_eq!(Image::decode_frame_owned(frame.clone()), Some(img));
@@ -2018,8 +2453,8 @@ mod tests {
             cols: 0,
             rows: 0,
             data: pixels.clone(),
-            format: WireFormat::Rgba,
             compressed: false,
+            ..Image::default()
         };
         let borrowed = img.to_rgba8().unwrap();
         assert_eq!(borrowed, pixels);
@@ -2046,6 +2481,7 @@ mod tests {
             data: vec![0x10, 0x20, 0x30],
             format: WireFormat::Rgb,
             compressed: false,
+            ..Image::default()
         };
         assert_eq!(rgb.take_rgba8().unwrap(), [0x10, 0x20, 0x30, 0xff]);
 
@@ -2061,8 +2497,8 @@ mod tests {
             cols: 0,
             rows: 0,
             data: z,
-            format: WireFormat::Rgba,
             compressed: true,
+            ..Image::default()
         };
         assert_eq!(
             img.take_rgba8(),
@@ -2089,8 +2525,8 @@ mod tests {
             cols: 0,
             rows: 0,
             data: z,
-            format: WireFormat::Rgba,
             compressed: true,
+            ..Image::default()
         };
         assert_eq!(img.to_rgba8(), None, "an over-budget inflate is dropped");
 
