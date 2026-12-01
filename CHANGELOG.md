@@ -62,6 +62,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The current tab in the sidebar is easy to find again** — The selected row
+  in the left tab sidebar (and the selected page in the Settings nav, which
+  shares its fill) now stands off the sidebar as far as the right panel's
+  current tab does off its panel. Its fill used to be a fainter step than any
+  other "you are here" mark in the window — on the default dark theme barely
+  distinguishable from a hovered row — so with every tab title in the column
+  near the same brightness, the current one was hard to pick out.
+
 - **The CLI resize e2e no longer fails on a correct capture** —
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell

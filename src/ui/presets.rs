@@ -106,7 +106,9 @@ pub mod state {
     /// The side panels' own, lighter rungs (see `Theme::panel_surface`).
     /// A panel lists many rows at once, and at the window's 1.30 the current
     /// one read as a dark slab; these land on #ededec / #e8e8e7 on the
-    /// default light rail (#f5f5f4).
+    /// default light rail (#f5f5f4). `PANEL_SELECTED` is the right panel's
+    /// row selection and only a floor for the rail's current tab, which steps
+    /// as far as the right panel's current-tab pill (see `Theme::surfaces`).
     pub const PANEL_HOVER: f32 = 1.07;
     pub const PANEL_SELECTED: f32 = 1.12;
     pub const TEXT_RESTING: f32 = 4.6;
@@ -296,10 +298,10 @@ impl Theme {
     /// `PANEL_*` rungs, and toward the panel's own shade rather than `fg`: a
     /// cool foreground (the default light's #1c1c1e) bleaches a warm panel's
     /// tint out of a rung this faint, and the row reads as a grey patch on
-    /// cream.
-    fn panel_surface(&self, base: u32, text_resting: u32, fg: u32) -> Surface {
+    /// cream. `selected_step` is how far the current row sits off `base`.
+    fn panel_surface(&self, base: u32, text_resting: u32, fg: u32, selected_step: f32) -> Surface {
         let shade = shade_of(base, fg);
-        let selected = raise(base, shade, state::PANEL_SELECTED);
+        let selected = raise(base, shade, selected_step);
         Surface {
             hover: raise(base, shade, state::PANEL_HOVER),
             selected,
@@ -431,8 +433,18 @@ impl Theme {
         // regular-weight current tab was the faintest mark in its column. The
         // current title is SEMIBOLD now and carries that on its own; a heavy
         // fill on top of it read as a pressed button rather than as a place.
-        let sidebar = self.panel_surface(m.sidebar, m.sidebar_fg, fg);
-        let rail = self.panel_surface(m.rail, m.rail_fg, fg);
+        let sidebar = self.panel_surface(m.sidebar, m.sidebar_fg, fg, state::PANEL_SELECTED);
+        // The rail's current tab is the same "you are here" mark as the right
+        // panel's current tab, a `secondary` pill on the panel fill. On the
+        // panel rung it was the fainter of the two by far — on the default
+        // dark rail 1.13:1 off the fill and 1.05:1 off a hovered row, beside a
+        // pill at 1.25:1 — and with every title in the column near-white the
+        // current one was hard to find. It takes the pill's step instead,
+        // measured on the pill's own panel so the rail's tint does not eat
+        // into it, and never drops under the panel rung it replaces. A light
+        // theme's pill is a light step too, so the slab stays away there.
+        let tab_pill = contrast(m.secondary, m.sidebar).max(state::PANEL_SELECTED);
+        let rail = self.panel_surface(m.rail, m.rail_fg, fg, tab_pill);
         Surfaces {
             window: self.surface(m.background),
             sidebar,
@@ -1843,6 +1855,29 @@ mod tests {
                     t.id
                 );
             }
+        }
+    }
+
+    /// The two "current tab" marks in the workspace — the rail's row on the
+    /// left, the right panel's word pill — read at one weight: the rail's
+    /// sits at least as far off the rail as the pill sits off its panel.
+    #[test]
+    fn rail_current_tab_reads_as_strongly_as_the_right_panel_tab() {
+        for t in builtins() {
+            let m = t.neutrals();
+            let rail = t.surfaces().rail;
+            let pill = contrast(m.secondary, m.sidebar);
+            let row = contrast(rail.selected, rail.base);
+            assert!(
+                row >= pill - 0.01,
+                "{}: the rail's current tab sits {row:.2}:1 off the rail, under the right panel tab pill's {pill:.2}:1",
+                t.id
+            );
+            assert!(
+                contrast(rail.selected, rail.hover) > 1.05,
+                "{}: the rail's current tab is barely apart from a hovered one",
+                t.id
+            );
         }
     }
 
