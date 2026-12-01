@@ -212,6 +212,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Remote ports the OS picked are no longer forwarded unasked** — A remote
+  pane's ports from 32768 up — the range the OS hands out when a program asks
+  for any free port — still show in the Info panel's Ports list but no longer
+  get an automatic forward and a "Remote :… is now http://localhost:…" notice.
+  Every Claude Code session holds one of these on loopback, on a new number
+  each start, so a host running a few agents announced a forward nobody wanted
+  every time one opened. Dev servers on their usual ports (3000, 5173, 8000…)
+  are forwarded as before, and the globe on any listed port still builds its
+  forward on a click.
+
 - **A folder group's pin is a marker, not a button** — The pin on a pinned
   folder group's header used to unpin the group on a single click, with no
   undo, scattering its tabs back into auto groups. It now only marks the group

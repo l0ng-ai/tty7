@@ -400,6 +400,25 @@ const PORT_WATCH_POLL: std::time::Duration = std::time::Duration::from_millis(50
 /// loop, and forwarding all of them helps nobody.
 const AUTO_FORWARD_BURST: usize = 4;
 
+/// The bottom of the range an OS hands out when a program binds port 0 and
+/// lets it choose: Linux starts there by default (32768–60999), and macOS, the
+/// BSDs and Windows start higher still, at 49152.
+///
+/// A listener up there is almost never a server someone started to look at.
+/// It is a program's own plumbing — every Claude Code session holds one on
+/// loopback, as do language servers, debuggers and MCP servers — and it comes
+/// back on a new number each time the program starts. Forwarding those turned
+/// the notice into noise, a new one for every agent session opened.
+const EPHEMERAL_PORT_FLOOR: u16 = 32768;
+
+/// Whether the port watch forwards `port` without being asked.
+///
+/// Only the automatic forward is held back. The port is still listed, and its
+/// globe still builds the forward on a click.
+pub(crate) fn auto_forwards_port(port: u16) -> bool {
+    port < EPHEMERAL_PORT_FLOOR
+}
+
 /// What the Ports and Forwards sections are describing.
 #[derive(Clone)]
 pub(crate) struct PaneForwardCtx {
@@ -1883,7 +1902,9 @@ impl Tty7App {
     /// they switched off is still in the list and so is left alone. Only ports
     /// bound somewhere this machine could reach through the tunnel — a
     /// listener pinned to one of the far host's own interfaces is a different
-    /// service, and guessing at it would build a forward to nothing.
+    /// service, and guessing at it would build a forward to nothing. Nor ports
+    /// the OS picked (`auto_forwards_port`): those are some program's own
+    /// plumbing, not a server anyone means to open.
     fn auto_forward_ports(&mut self, cx: &mut Context<Self>) {
         if !self.watching_ports() {
             return;
@@ -1902,6 +1923,7 @@ impl Tty7App {
                 .ports
                 .iter()
                 .filter(|p| crate::daemon::protocol::PortEntry::reaches_loopback(&p.addr))
+                .filter(|p| auto_forwards_port(p.port))
                 .map(|p| {
                     (
                         p.port,
@@ -2319,7 +2341,7 @@ fn compact_path(path: &std::path::Path, home: Option<&std::path::Path>) -> Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{InfoRow, InfoValue, format_rtt, forwards_port};
+    use super::{InfoRow, InfoValue, auto_forwards_port, format_rtt, forwards_port};
     use crate::daemon::protocol::{ForwardStatus, ManagedForward, SshForwardKind};
 
     fn forward(kind: SshForwardKind, target_host: &str, target_port: u16) -> ManagedForward {
@@ -2372,6 +2394,22 @@ mod tests {
         let mut off = forward(SshForwardKind::Local, "localhost", 3000);
         off.enabled = false;
         assert!(!forwards_port(&off, 3000));
+    }
+
+    /// Dev servers take a number of their own; a port the OS chose is some
+    /// program's plumbing — a Claude Code session holds one on every start —
+    /// and announcing each of those buried the notices that mattered.
+    #[test]
+    fn only_ports_someone_chose_are_forwarded_unasked() {
+        for port in [80, 3000, 5173, 8000, 8080, 8888, 32767] {
+            assert!(auto_forwards_port(port), ":{port} is a server's own number");
+        }
+        for port in [32768, 35285, 49152, 60999, 65535] {
+            assert!(
+                !auto_forwards_port(port),
+                ":{port} is in the range the OS hands out on bind(0)"
+            );
+        }
     }
 
     fn diff(added: u32, removed: u32, open: bool) -> InfoRow {
