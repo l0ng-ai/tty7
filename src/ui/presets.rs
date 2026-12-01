@@ -272,7 +272,19 @@ impl Theme {
             // nothing to look at first.
             sidebar_fg: title_ink(sidebar, title_floor),
             rail,
-            rail_fg: title_ink(rail, rail_title_floor),
+            // The rail's titles rest *on* their floor, not up under the cap.
+            // Only one of them is current, and at the cap (`fg` over
+            // `TEXT_STEP`, 10:1 on the default dark rail) every title in the
+            // column was near-white: the current one, at `fg`, was a single
+            // `TEXT_STEP` brighter and lost in the wash. On the floor the gap
+            // to the current title roughly doubles, and the floor already
+            // holds `TEXT_STEP` over the branch caption, so the column keeps
+            // its three rungs. Dimmed onto the floor, then lifted back across
+            // it — the bisection lands a hair under its target.
+            rail_fg: {
+                let rested = dim(title_ink(rail, rail_title_floor), rail, rail_title_floor);
+                at_least(rested, fg, rail, rail_title_floor)
+            },
             accent: legible_accent(bg, self.accent),
         }
     }
@@ -1881,6 +1893,32 @@ mod tests {
         }
     }
 
+    /// The rail's resting titles sit on their floor rather than up under the
+    /// cap, so the current title — at `fg` — stands clear of the column.
+    #[test]
+    fn rail_titles_rest_on_their_floor() {
+        for t in builtins() {
+            let m = t.neutrals();
+            let floor = TITLE_FLOOR.max(contrast(m.muted_foreground, m.rail) * state::TEXT_STEP);
+            let ratio = contrast(m.rail_fg, m.rail);
+            assert!(
+                (floor - 0.01..floor + 0.15).contains(&ratio),
+                "{}: rail title {:#08x} rests at {ratio:.2}:1, not on its {floor:.2}:1 floor",
+                t.id,
+                m.rail_fg
+            );
+        }
+        // On the default dark rail the current title used to sit a bare
+        // `TEXT_STEP` (1.4) over the rest of the column.
+        let dark = builtins().into_iter().find(|t| t.id == "dark").unwrap();
+        let rail = dark.surfaces().rail;
+        let step = contrast(rail.text_selected, rail.text_resting);
+        assert!(
+            step >= 1.9,
+            "dark: the current title is only {step:.2}:1 off the resting ones"
+        );
+    }
+
     #[test]
     fn state_ladder_is_theme_independent() {
         let ratios: Vec<f32> = builtins()
@@ -2068,6 +2106,7 @@ mod tests {
             for (name, sf) in [
                 ("window", s.window),
                 ("sidebar", s.sidebar),
+                ("rail", s.rail),
                 ("popover", s.popover),
             ] {
                 let on_fill = contrast(sf.text_selected, sf.selected);
