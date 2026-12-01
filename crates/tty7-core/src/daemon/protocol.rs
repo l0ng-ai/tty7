@@ -509,6 +509,23 @@ impl PortEntry {
         )
     }
 
+    /// The host a tunnel asks the far side to connect to, to reach a listener
+    /// bound to `addr` from that host's own loopback.
+    ///
+    /// `127.0.0.1`, except for a socket on IPv6 loopback alone — what a Node
+    /// dev server bound to `localhost` usually is on Linux. That socket refuses
+    /// `127.0.0.1`, so a forward aimed there reaches nothing; an automatic one
+    /// is retired once its probe is refused, then rebuilt by the next poll,
+    /// over and over. The IPv6 wildcard stays on `127.0.0.1`: it takes IPv4 as
+    /// well unless the socket is v6-only, and an sshd held to `AddressFamily
+    /// inet` cannot reach `::1` at all.
+    pub fn forward_host(addr: &str) -> &'static str {
+        match addr {
+            "::1" | "[::1]" => "::1",
+            _ => "127.0.0.1",
+        }
+    }
+
     /// What to copy, and what to open in a browser: `host:port`.
     ///
     /// Loopback and wildcard binds are spelled `localhost`, which is what
