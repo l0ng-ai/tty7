@@ -1399,6 +1399,18 @@ mod tests {
         assert_eq!(entry("172.17.0.1").authority(), "172.17.0.1:8080");
         assert_eq!(entry("192.168.1.20").authority(), "192.168.1.20:8080");
     }
+
+    #[test]
+    fn a_forward_aims_at_the_loopback_family_the_socket_is_on() {
+        // An IPv6-loopback-only server refuses 127.0.0.1; everything else
+        // reachable on loopback takes it.
+        for addr in ["[::1]", "::1"] {
+            assert_eq!(PortEntry::forward_host(addr), "::1", "{addr}");
+        }
+        for addr in ["", "*", "0.0.0.0", "::", "[::]", "127.0.0.1", "localhost"] {
+            assert_eq!(PortEntry::forward_host(addr), "127.0.0.1", "{addr}");
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

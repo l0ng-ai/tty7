@@ -1554,6 +1554,7 @@ impl Tty7App {
                 tiles_wide += 1;
                 let port = p.port;
                 let direct = p.authority();
+                let far_host = crate::daemon::protocol::PortEntry::forward_host(&p.addr);
                 actions = actions.child(
                     self.info_tile(
                         ("panel-port-open", i),
@@ -1562,7 +1563,7 @@ impl Tty7App {
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.open_pane_port(port, direct.clone(), cx)
+                        this.open_pane_port(port, far_host, direct.clone(), cx)
                     })),
                 );
             }
@@ -1732,9 +1733,13 @@ impl Tty7App {
     /// The forward is the part the user should not have to think about: they
     /// asked to see :3000, and where :3000 has to be tunnelled to be seen,
     /// that is this function's problem and not theirs.
+    ///
+    /// `far_host` is where the far side connects to reach the port — see
+    /// `PortEntry::forward_host`.
     pub(crate) fn open_pane_port(
         &mut self,
         port: u16,
+        far_host: &'static str,
         direct_authority: String,
         cx: &mut Context<Self>,
     ) {
@@ -1759,7 +1764,7 @@ impl Tty7App {
                 cx.spawn(async move |this, cx| {
                     let built = cx
                         .background_executor()
-                        .spawn(async move { route.ensure_loopback("127.0.0.1", port) })
+                        .spawn(async move { route.ensure_loopback(far_host, port) })
                         .await;
                     let _ = this.update_in(cx, |app, window, cx| match built {
                         Ok(f) => {
@@ -1890,12 +1895,19 @@ impl Tty7App {
         if !self.right_panel.managed_fresh {
             return;
         }
-        let listening: Vec<u16> = match self.right_panel.procs.as_ref() {
+        // Each port with the host the far side reaches it at: a server on
+        // IPv6 loopback alone refuses 127.0.0.1 (`PortEntry::forward_host`).
+        let listening: Vec<(u16, &'static str)> = match self.right_panel.procs.as_ref() {
             Some(procs) => procs
                 .ports
                 .iter()
                 .filter(|p| crate::daemon::protocol::PortEntry::reaches_loopback(&p.addr))
-                .map(|p| p.port)
+                .map(|p| {
+                    (
+                        p.port,
+                        crate::daemon::protocol::PortEntry::forward_host(&p.addr),
+                    )
+                })
                 .collect(),
             None => return,
         };
@@ -1903,21 +1915,21 @@ impl Tty7App {
         let managed = &self.loopback_panel.managed;
         let dismissed = self.right_panel.auto_dismissed.get(&owner);
         let pending = &self.right_panel.auto_pending;
-        let mut fresh: Vec<u16> = Vec::new();
-        for port in listening {
+        let mut fresh: Vec<(u16, &'static str)> = Vec::new();
+        for (port, far_host) in listening {
             if fresh.len() >= AUTO_FORWARD_BURST {
                 break;
             }
             // Two rows may name one port — a pre-forking server puts one per
             // worker on screen — and they want one forward between them.
-            if fresh.contains(&port)
+            if fresh.iter().any(|&(p, _)| p == port)
                 || pending.contains(&(owner, port))
                 || dismissed.is_some_and(|d| d.contains(&port))
                 || managed.iter().any(|m| targets_loopback_port(m, port))
             {
                 continue;
             }
-            fresh.push(port);
+            fresh.push((port, far_host));
         }
         if fresh.is_empty() {
             return;
@@ -1926,17 +1938,15 @@ impl Tty7App {
         // away, and this round trip crosses a network — does not ask again.
         self.right_panel
             .auto_pending
-            .extend(fresh.iter().map(|&port| (owner, port)));
+            .extend(fresh.iter().map(|&(port, _)| (owner, port)));
         cx.spawn(async move |this, cx| {
             let built = cx
                 .background_executor()
                 .spawn(async move {
                     fresh
                         .into_iter()
-                        .map(|port| {
-                            let local = route
-                                .ensure_loopback("127.0.0.1", port)
-                                .map(|f| f.local_port);
+                        .map(|(port, far_host)| {
+                            let local = route.ensure_loopback(far_host, port).map(|f| f.local_port);
                             (port, local)
                         })
                         .collect::<Vec<_>>()
