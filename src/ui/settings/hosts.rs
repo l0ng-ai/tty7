@@ -766,7 +766,37 @@ impl Tty7App {
             .when(form.wants_passphrase(), |v| {
                 v.child(secret(t(L10nKey::SettingsKeyPassphrase), &form.passphrase))
             })
-            .child(field("ProxyJump", &form.jump, errors.jump.is_some()));
+            .child(field("ProxyJump", &form.jump, errors.jump.is_some()))
+            // The algorithm overrides, folded away behind their group's name.
+            // The labels are the ssh_config keywords like the rows above;
+            // each box's placeholder says what blank means.
+            .child(
+                h_flex().pl(px(SSH_LABEL_W)).child(
+                    kit::button(
+                        "ssh-form-algorithms",
+                        t(L10nKey::SettingsGroupAlgorithms),
+                        BtnKind::Link,
+                    )
+                    .icon(if form.show_algorithms {
+                        "icons/settings/chevron-down.svg"
+                    } else {
+                        "icons/settings/chevron-right.svg"
+                    })
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        if let Some(form) = this.ssh_form_mut() {
+                            form.show_algorithms = !form.show_algorithms;
+                        }
+                        cx.notify();
+                    })),
+                ),
+            )
+            .when(form.show_algorithms, |v| {
+                v.child(field("Compression", &form.compression, false))
+                    .child(field("KexAlgorithms", &form.kex, false))
+                    .child(field("Ciphers", &form.cipher, false))
+                    .child(field("MACs", &form.mac, false))
+                    .child(field("HostKeyAlgorithms", &form.hostkey, false))
+            });
 
         v_flex()
             .gap(px(14.))
