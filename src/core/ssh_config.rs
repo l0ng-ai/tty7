@@ -397,14 +397,16 @@ fn apply_resolved(profile: &mut ManagedProfile, alias: &str, r: ResolvedHost) ->
     profile.algorithms.mac = r.macs.unwrap_or_default();
     profile.algorithms.kex = r.kex.unwrap_or_default();
     profile.algorithms.hostkey = r.hostkey_algorithms.unwrap_or_default();
-    profile.algorithms.compression = if r.compression == Some(true) {
-        vec![
+    // Blank already means compressed (see the daemon's `DEFAULT_COMPRESSION`),
+    // so the line that has to be written down is the one that turns it off.
+    profile.algorithms.compression = match r.compression {
+        Some(true) => vec![
             "zlib@openssh.com".to_string(),
             "zlib".to_string(),
             "none".to_string(),
-        ]
-    } else {
-        Vec::new()
+        ],
+        Some(false) => vec!["none".to_string()],
+        None => Vec::new(),
     };
     profile.forwards = r.forwards;
     r.proxy_jump
@@ -1133,6 +1135,36 @@ mod tests {
         );
         assert!(existing[0].algorithms.compression.is_empty());
         assert!(existing[0].algorithms.cipher.is_empty());
+    }
+
+    /// A blank compression list means "compressed" to the connection, so an
+    /// explicit `Compression no` has to survive the import as `none` rather
+    /// than collapse into the blank that would turn it back on.
+    #[test]
+    fn compression_no_imports_as_none_and_an_absent_line_as_blank() {
+        let root = temp_root("import-compression-no");
+        let ssh = root.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        let config = ssh.join("config");
+        std::fs::write(
+            &config,
+            "Host lan\n  HostName 10.0.0.6\n  Compression no\nHost wan\n  HostName 10.0.0.7\n",
+        )
+        .unwrap();
+
+        let mut existing = Vec::new();
+        merge_imported(&mut existing, import_profiles_from(config, &root));
+        let by_name = |name: &str| {
+            existing
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .algorithms
+                .compression
+                .clone()
+        };
+        assert_eq!(by_name("lan"), vec!["none".to_string()]);
+        assert!(by_name("wan").is_empty());
     }
 
     #[test]
