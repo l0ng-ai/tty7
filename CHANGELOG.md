@@ -62,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The SSH host editor has its algorithm overrides back** — The rebuilt
+  settings window left out the Compression, KexAlgorithms, Ciphers, MACs and
+  HostKeyAlgorithms boxes, so a host's algorithms could only be changed by
+  editing `servers.json` by hand. They are back under an **Algorithms** toggle
+  below ProxyJump, which opens by itself on a host that already overrides one
+  of them.
+
 - **The CLI resize e2e no longer fails on a correct capture** —
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell

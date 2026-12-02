@@ -100,7 +100,8 @@ const FIELD_W: f32 = crate::ui::settings::kit::CONTROL_W;
 const PATH_FIELD_W: f32 = 240.;
 
 /// The host editor's label column, and how wide a field beside one grows to.
-const SSH_LABEL_W: f32 = 96.;
+/// Wide enough for the longest keyword it labels, `HostKeyAlgorithms`.
+const SSH_LABEL_W: f32 = 116.;
 const FORM_FIELD_W: f32 = 300.;
 
 /// Width a settings row needs before its label and its control fit side by
@@ -1461,6 +1462,11 @@ pub(crate) struct SshProfileForm {
     mac: Entity<InputState>,
     hostkey: Entity<InputState>,
     compression: Entity<InputState>,
+    /// Whether the editor shows the five algorithm rows. They are the
+    /// overrides almost nobody needs, so they fold away — but a host that
+    /// already sets one opens with them showing, or the value would be in
+    /// force with nothing on screen to say so.
+    show_algorithms: bool,
     keepalive_interval: Entity<InputState>,
     keepalive_count: Entity<InputState>,
     connect_timeout: Entity<InputState>,
@@ -1926,6 +1932,22 @@ fn seed_input(
     })
 }
 
+/// A comma-separated list box — the algorithm overrides — whose placeholder
+/// says what leaving it blank means.
+fn seed_list_input(
+    window: &mut Window,
+    cx: &mut Context<Tty7App>,
+    values: &[String],
+    hint: L10nKey,
+) -> Entity<InputState> {
+    let value = values.join(", ");
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t(hint))
+            .default_value(value)
+    })
+}
+
 /// A picked path written the way a config file spells it. `~/.ssh/id_ed25519`
 /// keeps meaning the right file on another machine, or after the account is
 /// renamed; the absolute path the system picker hands back does not.
@@ -2291,16 +2313,28 @@ impl Tty7App {
         );
         let socks = seed_input(window, cx, &host_port_text(&profile.socks_proxy), false);
         let http = seed_input(window, cx, &host_port_text(&profile.http_proxy), false);
-        let kex = seed_input(window, cx, &profile.algorithms.kex.join(", "), false);
-        let cipher = seed_input(window, cx, &profile.algorithms.cipher.join(", "), false);
-        let mac = seed_input(window, cx, &profile.algorithms.mac.join(", "), false);
-        let hostkey = seed_input(window, cx, &profile.algorithms.hostkey.join(", "), false);
-        let compression = seed_input(
+        let algorithms = &profile.algorithms;
+        let kex = seed_list_input(
             window,
             cx,
-            &profile.algorithms.compression.join(", "),
-            false,
+            &algorithms.kex,
+            L10nKey::SettingsKexAlgorithmsDesc,
         );
+        let cipher = seed_list_input(window, cx, &algorithms.cipher, L10nKey::SettingsCiphersDesc);
+        let mac = seed_list_input(window, cx, &algorithms.mac, L10nKey::SettingsMacsDesc);
+        let hostkey = seed_list_input(
+            window,
+            cx,
+            &algorithms.hostkey,
+            L10nKey::SettingsHostKeyAlgorithmsDesc,
+        );
+        let compression = seed_list_input(
+            window,
+            cx,
+            &algorithms.compression,
+            L10nKey::SettingsCompressionDesc,
+        );
+        let show_algorithms = algorithms != &Algorithms::default();
         let keepalive_interval = seed_input(
             window,
             cx,
@@ -2407,6 +2441,7 @@ impl Tty7App {
             mac,
             hostkey,
             compression,
+            show_algorithms,
             keepalive_interval,
             keepalive_count,
             connect_timeout,
@@ -4159,6 +4194,40 @@ mod gpui_tests {
                 if !keys {
                     assert!(!form.wants_passphrase(), "{auth:?} never tries a key");
                 }
+                app.cancel_ssh_form(cx);
+            });
+            vcx.run_until_parked();
+        }
+    }
+
+    /// The algorithm rows fold away on a host that sets none of them, and
+    /// open on one that sets any: an override in force with nothing on screen
+    /// to say so is how a host ends up "mysteriously" slow or unreachable.
+    /// What the rows hold round-trips through the form unchanged.
+    #[gpui::test]
+    fn the_algorithm_rows_open_on_a_host_that_overrides_one(cx: &mut TestAppContext) {
+        use crate::core::ssh_profile::SshProfile;
+        crate::core::config::pin_test_config_dir();
+        let (app, mut vcx) = harness(cx);
+        for (compression, open) in [
+            (vec![], false),
+            (vec!["zlib@openssh.com".to_string()], true),
+        ] {
+            let mut profile = SshProfile::new("algorithms");
+            profile.host = "example.com".into();
+            profile.algorithms.compression = compression.clone();
+            let id = profile.id;
+            app.update_in(&mut vcx, |app, window, cx| {
+                cx.global_mut::<Config>().ssh_profiles.push(profile);
+                app.open_ssh_profile_in_settings(id, window, cx);
+                let form = app.active_settings().unwrap().ssh_form.as_ref().unwrap();
+                assert_eq!(form.show_algorithms, open, "{compression:?}");
+                let (collected, _) = app.ssh_form_collect(cx).unwrap();
+                assert_eq!(collected.algorithms.compression, compression);
+                assert!(
+                    !app.ssh_form_dirty(cx),
+                    "an untouched form has nothing to save"
+                );
                 app.cancel_ssh_form(cx);
             });
             vcx.run_until_parked();
