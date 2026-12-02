@@ -119,7 +119,25 @@ struct ReaderSignals {
     local_conpty: Arc<AtomicBool>,
     /// Whether the program in the pane switched on DEC mode 2031.
     color_scheme_updates: Arc<AtomicBool>,
+    /// See [`RemoteTerminal::replay_settled`].
+    replay_settled: Arc<AtomicBool>,
 }
+
+/// Raises a flag when dropped — the reader's way of saying "settled" on every
+/// path out of its thread, the early returns included.
+struct RaiseOnDrop(Arc<AtomicBool>);
+
+impl Drop for RaiseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// How long a link may sit silent before the reader takes the replay as
+/// over. The daemon sends the whole replay back to back, so a gap this long
+/// is the end of it — or a link too stalled for the replay to be worth
+/// waiting on. Only a hint: see [`RemoteTerminal::replay_settled`].
+const REPLAY_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// What kind of pty is at the far end of a pane's link, which is what decides
 /// whether a conhost stands between the application and us.
@@ -655,6 +673,9 @@ pub struct RemoteTerminal {
     local_conpty: Arc<AtomicBool>,
     /// Whether the program in the pane switched on DEC mode 2031.
     color_scheme_updates: Arc<AtomicBool>,
+    /// Raised once the current link's replay is over. A fresh flag per link,
+    /// so a relink never reads the previous link's answer.
+    replay_settled: Arc<AtomicBool>,
 }
 
 /// The workspace id a spawn carries, so the pane's shell gets `$TTY7_WS` and a
@@ -958,6 +979,7 @@ impl RemoteTerminal {
         self.images.clear();
 
         let quit = Arc::new(AtomicBool::new(false));
+        self.replay_settled = Arc::new(AtomicBool::new(false));
         let reader = Self::spawn_reader(
             self.term.clone(),
             self.proxy.clone(),
@@ -992,6 +1014,7 @@ impl RemoteTerminal {
                 // remembers what a `RemoteContext` taught the old reader.
                 local_conpty: self.local_conpty.clone(),
                 color_scheme_updates: self.color_scheme_updates.clone(),
+                replay_settled: self.replay_settled.clone(),
             },
         );
         self.reader_thread = Some(reader);
@@ -1095,6 +1118,7 @@ impl RemoteTerminal {
         let reader_quit = Arc::new(AtomicBool::new(false));
         let local_conpty = Arc::new(AtomicBool::new(pty == PtySource::LocalConpty));
         let color_scheme_updates = Arc::new(AtomicBool::new(false));
+        let replay_settled = Arc::new(AtomicBool::new(false));
         let reader_thread = Self::spawn_reader(
             term.clone(),
             proxy.clone(),
@@ -1122,6 +1146,7 @@ impl RemoteTerminal {
                 lease: lease.clone(),
                 local_conpty: local_conpty.clone(),
                 color_scheme_updates: color_scheme_updates.clone(),
+                replay_settled: replay_settled.clone(),
             },
         );
 
@@ -1168,6 +1193,7 @@ impl RemoteTerminal {
             reader_quit,
             local_conpty,
             color_scheme_updates,
+            replay_settled,
         })
     }
 
@@ -1242,7 +1268,10 @@ impl RemoteTerminal {
                     lease,
                     local_conpty,
                     color_scheme_updates,
+                    replay_settled,
                 } = signals;
+                let replay_settled = RaiseOnDrop(replay_settled);
+                let mut last_read = std::time::Instant::now();
                 let mut awaiting_replay = awaiting_replay;
                 crate::core::threads::promote_to_user_interactive();
                 let mut stream = read_half;
@@ -1469,6 +1498,9 @@ impl RemoteTerminal {
                                 break 'main;
                             }
                         };
+                        if !matches!(msg, DaemonMsg::Size(_) | DaemonMsg::Snapshot(_)) {
+                            replay_settled.0.store(true, Ordering::Release);
+                        }
                         // Once per replay (a modes Snapshot, then one per
                         // ring segment), at the first frame past the ring —
                         // not when what was read runs out: an 8 MiB ring
@@ -1888,13 +1920,19 @@ impl RemoteTerminal {
                                 tr_reads += 1;
                                 tr_bytes += n as u64;
                             }
+                            last_read = std::time::Instant::now();
                             pending.extend_from_slice(&scratch[..n]);
                         }
                         Err(e)
                             if matches!(
                                 e.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
+                            ) =>
+                        {
+                            if last_read.elapsed() >= REPLAY_QUIET {
+                                replay_settled.0.store(true, Ordering::Release);
+                            }
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(e) => {
                             teardown(Some(&format!("read failed: {e}")));
@@ -1914,6 +1952,19 @@ impl RemoteTerminal {
 
     pub fn child_exited(&self) -> bool {
         self.child_exited.load(Ordering::SeqCst)
+    }
+
+    /// Whether the current link's replay is over: the reader has read past
+    /// the ring (the first frame that is neither a `Size` nor a `Snapshot` —
+    /// the stored state the daemon sends after it, or live output), or the
+    /// link fell quiet for [`REPLAY_QUIET`], or the reader is gone.
+    ///
+    /// A hint for scheduling, not a promise about the grid: a relink that
+    /// brings the pane on screen first waits on it before dialling the rest,
+    /// so the one the user is looking at has the link to itself. Shared, so
+    /// the caller can poll it without going back through the view.
+    pub fn replay_settled(&self) -> Arc<AtomicBool> {
+        self.replay_settled.clone()
     }
 
     pub(super) fn is_local_conpty(&self) -> bool {
@@ -4737,6 +4788,95 @@ mod replay_tests {
         );
         assert_eq!(escape, b"\x1b[27u");
     }
+    fn wait_for_flag(flag: &AtomicBool, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while std::time::Instant::now() < deadline {
+            if flag.load(Ordering::Acquire) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        flag.load(Ordering::Acquire)
+    }
+
+    /// A relink's back wave waits on this flag, so it has to stay down while
+    /// the ring is still arriving — a `Size` and a `Snapshot` per segment —
+    /// and come up at the first frame past it, the stored state the daemon
+    /// sends once the ring is out.
+    #[test]
+    fn the_replay_settles_at_the_first_frame_past_the_ring() {
+        crate::core::config::pin_test_config_dir();
+        let (client_side, mut daemon) = socket_pair();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+        let settled = term.replay_settled();
+
+        for segment in 0..3 {
+            DaemonMsg::Size(ws(80, 24)).encode(&mut daemon).unwrap();
+            DaemonMsg::Snapshot(format!("segment {segment}\r\n").into_bytes())
+                .encode(&mut daemon)
+                .unwrap();
+        }
+        assert!(
+            !wait_for_flag(&settled, std::time::Duration::from_millis(100)),
+            "nothing past the ring has arrived yet"
+        );
+
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: Some(0),
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        assert!(
+            wait_for_flag(&settled, std::time::Duration::from_secs(2)),
+            "the stored state after the ring ends the replay"
+        );
+    }
+
+    /// Each link gets its own flag: a relink must not inherit the answer the
+    /// old link gave. And a replay with nothing stored after the ring (no
+    /// shell integration, no agent, nothing printing) still settles, once the
+    /// link has gone quiet.
+    #[test]
+    fn a_relink_replays_under_a_fresh_flag_that_a_quiet_link_settles() {
+        crate::core::config::pin_test_config_dir();
+        let (old_client, mut old_daemon) = socket_pair();
+        let (new_client, mut new_daemon) = socket_pair();
+        let mut term = RemoteTerminal::from_stream(old_client, TermSize::new(80, 24)).unwrap();
+        DaemonMsg::Output(b"live".to_vec())
+            .encode(&mut old_daemon)
+            .unwrap();
+        let old = term.replay_settled();
+        assert!(wait_for_flag(&old, std::time::Duration::from_secs(2)));
+
+        term.adopt_relink(
+            new_client,
+            Vec::new(),
+            &PaneRoute::Local,
+            TermSize::new(80, 24),
+            8,
+            16,
+        )
+        .unwrap();
+        let settled = term.replay_settled();
+        assert!(
+            !Arc::ptr_eq(&old, &settled),
+            "the relink got a flag of its own"
+        );
+        DaemonMsg::Size(ws(80, 24)).encode(&mut new_daemon).unwrap();
+        DaemonMsg::Snapshot(b"only the ring".to_vec())
+            .encode(&mut new_daemon)
+            .unwrap();
+        assert!(
+            !wait_for_flag(&settled, std::time::Duration::from_millis(100)),
+            "a ring just sent is still arriving"
+        );
+        assert!(
+            wait_for_flag(&settled, std::time::Duration::from_secs(3)),
+            "a link quiet for longer than REPLAY_QUIET has finished replaying"
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -4775,7 +4915,7 @@ mod windows_tests {
         );
     }
 
-    /// The reconnect path: `relink_panes` calls this on the UI thread right
+    /// The reconnect path: `dial_relink` calls this on the UI thread right
     /// after a remote workspace re-attaches, with the old link still parked
     /// on a zombie route. It must swap links promptly, and the adopted link
     /// must actually work.
