@@ -1012,7 +1012,13 @@ pub enum DaemonMsg {
     GraphicsReset,
     /// A placement at a row relative to the selected screen's replayed top.
     /// `image` selects an Image frame; otherwise `frame` is a Placement frame.
-    GraphicsAnchor { alt: bool, row: i64, col: u32, image: bool, frame: Vec<u8> },
+    GraphicsAnchor {
+        alt: bool,
+        row: i64,
+        col: u32,
+        image: bool,
+        frame: Vec<u8>,
+    },
     /// End the final graphics snapshot; subsequent operations are live.
     GraphicsEnd,
     /// A kitty graphics delete (`a=d`) lifted out of the PTY stream daemon-side.
@@ -1575,9 +1581,18 @@ impl DaemonMsg {
             DaemonMsg::Image(frame) => write_frame(w, kind::IMAGE, frame),
             DaemonMsg::GraphicsReset => write_frame(w, kind::GRAPHICS_RESET, &[]),
             DaemonMsg::GraphicsEnd => write_frame(w, kind::GRAPHICS_END, &[]),
-            DaemonMsg::GraphicsAnchor { alt, row, col, image, frame } => {
+            DaemonMsg::GraphicsAnchor {
+                alt,
+                row,
+                col,
+                image,
+                frame,
+            } => {
                 if frame.len() > MAX_FRAME.saturating_sub(14) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "graphics anchor exceeds MAX_FRAME"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "graphics anchor exceeds MAX_FRAME",
+                    ));
                 }
                 let mut payload = Vec::with_capacity(14 + frame.len());
                 payload.push(u8::from(*alt));
@@ -1648,13 +1663,23 @@ impl DaemonMsg {
             kind::IMAGE => DaemonMsg::Image(payload),
             kind::GRAPHICS_RESET | kind::GRAPHICS_END => {
                 if !payload.is_empty() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid graphics boundary"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid graphics boundary",
+                    ));
                 }
-                if k == kind::GRAPHICS_RESET { DaemonMsg::GraphicsReset } else { DaemonMsg::GraphicsEnd }
+                if k == kind::GRAPHICS_RESET {
+                    DaemonMsg::GraphicsReset
+                } else {
+                    DaemonMsg::GraphicsEnd
+                }
             }
             kind::GRAPHICS_ANCHOR => {
                 if payload.len() < 14 || payload[0] > 1 || payload[13] > 1 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid graphics anchor"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid graphics anchor",
+                    ));
                 }
                 DaemonMsg::GraphicsAnchor {
                     alt: payload[0] != 0,
@@ -1738,7 +1763,13 @@ mod tests {
         let mut bad = vec![0; 14];
         bad[13] = 2;
         assert!(DaemonMsg::from_frame(kind::GRAPHICS_ANCHOR, bad).is_err());
-        let msg = DaemonMsg::GraphicsAnchor { alt: false, row: -1, col: 0, image: true, frame: vec![0; MAX_FRAME - 13] };
+        let msg = DaemonMsg::GraphicsAnchor {
+            alt: false,
+            row: -1,
+            col: 0,
+            image: true,
+            frame: vec![0; MAX_FRAME - 13],
+        };
         assert!(msg.encode(&mut Vec::new()).is_err());
     }
 
@@ -1778,7 +1809,13 @@ mod tests {
             DaemonMsg::Output(b"hello\r\n".to_vec()),
             DaemonMsg::Image(vec![0xaa, 0xbb]),
             DaemonMsg::GraphicsReset,
-            DaemonMsg::GraphicsAnchor { alt: true, row: -42, col: 7, image: false, frame: vec![1, 2] },
+            DaemonMsg::GraphicsAnchor {
+                alt: true,
+                row: -42,
+                col: 7,
+                image: false,
+                frame: vec![1, 2],
+            },
             DaemonMsg::GraphicsEnd,
             DaemonMsg::PlaceImage(vec![7, 0, 0, 0]),
             DaemonMsg::DeleteImage(vec![b'A', 0, 0, 0, 0, 0, 0, 0, 0]),

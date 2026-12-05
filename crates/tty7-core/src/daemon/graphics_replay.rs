@@ -16,10 +16,10 @@
 
 use std::collections::VecDeque;
 
+use super::graphics_shadow::GraphicsShadow;
 use crate::core::kitty_graphics::{Image, ImageDelete, Placement, WireFormat};
 use crate::core::term_modes::{ALT_SCREEN, TerminalModes};
 use crate::daemon::protocol::{DaemonMsg, WinSize};
-use super::graphics_shadow::GraphicsShadow;
 
 const MAX_UPLOADS: usize = 256;
 const MAX_UPLOAD_BYTES: usize = 64 << 20;
@@ -154,62 +154,137 @@ impl LiveScreen {
     fn apply(&mut self, msg: &DaemonMsg, row: i64, col: u32) {
         match msg {
             DaemonMsg::Image(frame) => {
-                let Some(img) = Image::decode_frame(frame) else { return };
+                let Some(img) = Image::decode_frame(frame) else {
+                    return;
+                };
                 if img.id != 0 {
                     self.forget(img.id);
                     // PNG dimensions come from IHDR, not the optional Kitty s/v fields.
-                    let (width, height) = if img.format == WireFormat::Png && img.data.len() >= 24 && &img.data[..8] == b"\x89PNG\r\n\x1a\n" {
-                        (u32::from_be_bytes(img.data[16..20].try_into().unwrap()), u32::from_be_bytes(img.data[20..24].try_into().unwrap()))
-                    } else { (img.width, img.height) };
-                    let decoded = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-                    if decoded > MAX_UPLOAD_BYTES || frame.len() > MAX_UPLOAD_BYTES { return }
+                    let (width, height) = if img.format == WireFormat::Png
+                        && img.data.len() >= 24
+                        && &img.data[..8] == b"\x89PNG\r\n\x1a\n"
+                    {
+                        (
+                            u32::from_be_bytes(img.data[16..20].try_into().unwrap()),
+                            u32::from_be_bytes(img.data[20..24].try_into().unwrap()),
+                        )
+                    } else {
+                        (img.width, img.height)
+                    };
+                    let decoded = (width as usize)
+                        .saturating_mul(height as usize)
+                        .saturating_mul(4);
+                    if decoded > MAX_UPLOAD_BYTES || frame.len() > MAX_UPLOAD_BYTES {
+                        return;
+                    }
                     self.uploads.push_back((img.id, frame.clone(), decoded));
                 }
                 if !img.transmit_only {
                     let (image, frame) = if img.id == 0 {
                         // Anchor metadata adds 14 wire bytes.
-                        if frame.len() > crate::daemon::protocol::MAX_FRAME - 14 { return }
+                        if frame.len() > crate::daemon::protocol::MAX_FRAME - 14 {
+                            return;
+                        }
                         (true, frame.clone())
                     } else {
-                        let p = Placement { id: img.id, placement: img.placement,
-                            cols: img.cols, rows: img.rows, src_x: img.src_x, src_y: img.src_y,
-                            src_w: img.src_w, src_h: img.src_h, cell_x: img.cell_x,
-                            cell_y: img.cell_y, z_index: img.z_index };
+                        let p = Placement {
+                            id: img.id,
+                            placement: img.placement,
+                            cols: img.cols,
+                            rows: img.rows,
+                            src_x: img.src_x,
+                            src_y: img.src_y,
+                            src_w: img.src_w,
+                            src_h: img.src_h,
+                            cell_x: img.cell_x,
+                            cell_y: img.cell_y,
+                            z_index: img.z_index,
+                        };
                         (false, p.encode_frame())
                     };
-                    self.placements.push_back(LivePlacement { id: img.id, placement: img.placement, row, col, image, frame });
+                    self.placements.push_back(LivePlacement {
+                        id: img.id,
+                        placement: img.placement,
+                        row,
+                        col,
+                        image,
+                        frame,
+                    });
                 }
             }
             DaemonMsg::PlaceImage(frame) => {
-                let Some(p) = Placement::decode_frame(frame) else { return };
-                if !self.uploads.iter().any(|(id, _, _)| *id == p.id) { return }
-                if p.placement != 0 {
-                    self.placements.retain(|old| old.id != p.id || old.placement != p.placement);
+                let Some(p) = Placement::decode_frame(frame) else {
+                    return;
+                };
+                if !self.uploads.iter().any(|(id, _, _)| *id == p.id) {
+                    return;
                 }
-                self.placements.push_back(LivePlacement { id: p.id, placement: p.placement, row, col, image: false, frame: frame.clone() });
+                if p.placement != 0 {
+                    self.placements
+                        .retain(|old| old.id != p.id || old.placement != p.placement);
+                }
+                self.placements.push_back(LivePlacement {
+                    id: p.id,
+                    placement: p.placement,
+                    row,
+                    col,
+                    image: false,
+                    frame: frame.clone(),
+                });
             }
             DaemonMsg::DeleteImage(frame) => {
-                let Some(d) = ImageDelete::decode(frame) else { return };
+                let Some(d) = ImageDelete::decode(frame) else {
+                    return;
+                };
                 match d.target {
                     b'a' => self.placements.clear(),
                     b'A' => *self = Self::default(),
                     b'i' => self.placements.retain(|p| p.id != d.id),
                     b'I' => self.forget(d.id),
                     b'p' | b'P' => {
-                        let ids: Vec<_> = self.placements.iter().filter(|p| p.placement == d.placement && (d.id == 0 || p.id == d.id)).map(|p| p.id).collect();
-                        self.placements.retain(|p| !(p.placement == d.placement && (d.id == 0 || p.id == d.id)));
-                        if d.target == b'P' { for id in ids { if id != 0 { self.forget(id); } } }
+                        let ids: Vec<_> = self
+                            .placements
+                            .iter()
+                            .filter(|p| p.placement == d.placement && (d.id == 0 || p.id == d.id))
+                            .map(|p| p.id)
+                            .collect();
+                        self.placements.retain(|p| {
+                            !(p.placement == d.placement && (d.id == 0 || p.id == d.id))
+                        });
+                        if d.target == b'P' {
+                            for id in ids {
+                                if id != 0 {
+                                    self.forget(id);
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
-        while self.uploads.len() > MAX_UPLOADS || self.uploads.iter().map(|(_, _, decoded)| *decoded).sum::<usize>() > MAX_UPLOAD_BYTES || self.uploads.iter().map(|(_, f, _)| f.len()).sum::<usize>() > MAX_UPLOAD_BYTES {
+        while self.uploads.len() > MAX_UPLOADS
+            || self
+                .uploads
+                .iter()
+                .map(|(_, _, decoded)| *decoded)
+                .sum::<usize>()
+                > MAX_UPLOAD_BYTES
+            || self.uploads.iter().map(|(_, f, _)| f.len()).sum::<usize>() > MAX_UPLOAD_BYTES
+        {
             let id = self.uploads.front().unwrap().0;
             self.forget(id);
         }
-        while self.placements.len() > MAX_PLACEMENTS || self.placements.iter().filter(|p| p.image).map(|p| p.frame.len()).sum::<usize>() > MAX_UPLOAD_BYTES {
+        while self.placements.len() > MAX_PLACEMENTS
+            || self
+                .placements
+                .iter()
+                .filter(|p| p.image)
+                .map(|p| p.frame.len())
+                .sum::<usize>()
+                > MAX_UPLOAD_BYTES
+        {
             self.placements.pop_front();
         }
     }
@@ -262,7 +337,15 @@ impl GraphicsReplay {
         Self {
             end: 0,
             head: 0,
-            shadow: GraphicsShadow::new(WinSize { cols: 80, rows: 24, cell_w: 8, cell_h: 16 }, 10_000),
+            shadow: GraphicsShadow::new(
+                WinSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 16,
+                },
+                10_000,
+            ),
             live_screens: [LiveScreen::default(), LiveScreen::default()],
             screen_tops: [0, 0],
             saw_graphics: false,
@@ -295,7 +378,9 @@ impl GraphicsReplay {
             .expect("graphics text position overflow");
         let mut start = 0;
         for (i, &b) in bytes.iter().enumerate() {
-            if !matches!(b, b'h' | b'l' | b'c') { continue; }
+            if !matches!(b, b'h' | b'l' | b'c') {
+                continue;
+            }
             self.shadow.feed(&bytes[start..i]);
             self.live_modes.feed(&bytes[start..i]);
             let before = self.live_modes.is_on(ALT_SCREEN);
@@ -395,7 +480,9 @@ impl GraphicsReplay {
     /// history-relative rows; reflow, partial scrolling regions and history
     /// eviction can move image anchors differently from this approximation.
     pub fn snapshot(&self) -> Vec<DaemonMsg> {
-        if !self.saw_graphics { return Vec::new(); }
+        if !self.saw_graphics {
+            return Vec::new();
+        }
         let mut out = vec![DaemonMsg::GraphicsReset];
         for (alt, screen) in self.live_screens.iter().enumerate() {
             for (_, frame, _) in &screen.uploads {
@@ -406,7 +493,13 @@ impl GraphicsReplay {
         }
         for (alt, screen) in self.live_screens.iter().enumerate() {
             for p in &screen.placements {
-                out.push(DaemonMsg::GraphicsAnchor { alt: alt != 0, row: p.row - self.screen_tops[alt], col: p.col, image: p.image, frame: p.frame.clone() });
+                out.push(DaemonMsg::GraphicsAnchor {
+                    alt: alt != 0,
+                    row: p.row - self.screen_tops[alt],
+                    col: p.col,
+                    image: p.image,
+                    frame: p.frame.clone(),
+                });
             }
         }
         out.push(DaemonMsg::GraphicsEnd);
@@ -670,7 +763,9 @@ mod tests {
         let mut r = GraphicsReplay::new();
         r.resize(SIZE);
         r.append_text(b"\x1b[4;9H");
-        let DaemonMsg::Image(frame) = image(7, 3) else { unreachable!() };
+        let DaemonMsg::Image(frame) = image(7, 3) else {
+            unreachable!()
+        };
         let mut img = Image::decode_frame(&frame).unwrap();
         img.src_x = 2;
         img.cols = 4;
@@ -685,10 +780,21 @@ mod tests {
         assert!(snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor {alt: true, row: 1, col: 4, image: true, frame} if Image::decode_frame(frame).is_some_and(|p| p.id == 0))));
         r.event(delete(b'A', 0, 0), SIZE).unwrap();
         let snapshot = r.snapshot();
-        assert!(!snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: false, .. })));
-        assert!(snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: true, .. })));
+        assert!(
+            !snapshot
+                .iter()
+                .any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: false, .. }))
+        );
+        assert!(
+            snapshot
+                .iter()
+                .any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: true, .. }))
+        );
         r.append_text(b"\x1b[?1049h");
-        assert!(matches!(r.snapshot().as_slice(), [DaemonMsg::GraphicsReset, DaemonMsg::GraphicsEnd]));
+        assert!(matches!(
+            r.snapshot().as_slice(),
+            [DaemonMsg::GraphicsReset, DaemonMsg::GraphicsEnd]
+        ));
     }
 
     #[test]
@@ -697,7 +803,15 @@ mod tests {
         r.resize(WinSize { rows: 3, ..SIZE });
         r.event(image(7, 1), SIZE).unwrap();
         r.append_text(b"\r\n\r\n\r\n\x1b[?1049h");
-        assert!(r.snapshot().iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: false, row: -1, col: 0, .. })));
+        assert!(r.snapshot().iter().any(|m| matches!(
+            m,
+            DaemonMsg::GraphicsAnchor {
+                alt: false,
+                row: -1,
+                col: 0,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -706,12 +820,26 @@ mod tests {
         r.resize(WinSize { rows: 3, ..SIZE });
         r.event(image(7, 1), SIZE).unwrap();
         r.append_text(b"\r\n\r\n\r\n");
-        assert!(r.snapshot().iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { row: -1, col: 0, .. })));
+        assert!(r.snapshot().iter().any(|m| matches!(
+            m,
+            DaemonMsg::GraphicsAnchor {
+                row: -1,
+                col: 0,
+                ..
+            }
+        )));
         r.append_text(b"\x1b[2;6H");
         r.event(image(7, 2), SIZE).unwrap();
-        let anchors: Vec<_> = r.snapshot().into_iter().filter(|m| matches!(m, DaemonMsg::GraphicsAnchor { .. })).collect();
+        let anchors: Vec<_> = r
+            .snapshot()
+            .into_iter()
+            .filter(|m| matches!(m, DaemonMsg::GraphicsAnchor { .. }))
+            .collect();
         assert_eq!(anchors.len(), 1);
-        assert!(matches!(&anchors[0], DaemonMsg::GraphicsAnchor { row: 1, col: 5, .. }));
+        assert!(matches!(
+            &anchors[0],
+            DaemonMsg::GraphicsAnchor { row: 1, col: 5, .. }
+        ));
     }
 
     #[test]

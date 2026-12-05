@@ -4875,9 +4875,14 @@ mod tests {
             messages.iter().any(|msg| match msg {
                 DaemonMsg::Image(frame) => Image::decode_frame(frame)
                     .is_some_and(|image| image.id == 7 && !image.transmit_only),
-                DaemonMsg::GraphicsAnchor { alt: false, row: 0, col: 0, image: false, frame } =>
-                    crate::core::kitty_graphics::Placement::decode_frame(frame)
-                        .is_some_and(|placement| placement.id == 7),
+                DaemonMsg::GraphicsAnchor {
+                    alt: false,
+                    row: 0,
+                    col: 0,
+                    image: false,
+                    frame,
+                } => crate::core::kitty_graphics::Placement::decode_frame(frame)
+                    .is_some_and(|placement| placement.id == 7),
                 _ => false,
             }),
             "replay must restore the image's visible placement, not only its pixels"
@@ -4917,9 +4922,14 @@ mod tests {
             messages.iter().any(|msg| match msg {
                 DaemonMsg::Image(frame) => Image::decode_frame(frame)
                     .is_some_and(|image| image.id == 7 && !image.transmit_only),
-                DaemonMsg::GraphicsAnchor { alt: false, row: 0, col: 0, image: false, frame } =>
-                    crate::core::kitty_graphics::Placement::decode_frame(frame)
-                        .is_some_and(|placement| placement.id == 7),
+                DaemonMsg::GraphicsAnchor {
+                    alt: false,
+                    row: 0,
+                    col: 0,
+                    image: false,
+                    frame,
+                } => crate::core::kitty_graphics::Placement::decode_frame(frame)
+                    .is_some_and(|placement| placement.id == 7),
                 _ => false,
             }),
             "replay must restore the visible placement after text eviction"
@@ -4931,23 +4941,59 @@ mod tests {
         use crate::core::kitty_graphics::{Image, Placement};
         let mut st = test_state(true);
         record_output(&mut st, b"\x1b[3;5H");
-        let img = Image { id: 7, placement: 1, width: 1, height: 1, data: vec![1, 2, 3, 4], ..Image::default() };
+        let img = Image {
+            id: 7,
+            placement: 1,
+            width: 1,
+            height: 1,
+            data: vec![1, 2, 3, 4],
+            ..Image::default()
+        };
         record_ordered_output(&mut st, b"", &[GraphicsFrame::Image(img.encode_frame())]);
-        let changing = Image { id: 8, ..img.clone() };
-        let place = Placement { id: 8, placement: 5, cols: 2, rows: 3, src_x: 0, src_y: 0, src_w: 0, src_h: 0, cell_x: 0, cell_y: 0, z_index: 0 };
+        let changing = Image {
+            id: 8,
+            ..img.clone()
+        };
+        let place = Placement {
+            id: 8,
+            placement: 5,
+            cols: 2,
+            rows: 3,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+        };
         for _ in 0..400 {
-            record_ordered_output(&mut st, b"", &[
-                GraphicsFrame::Image(changing.encode_frame()),
-                GraphicsFrame::Place(place.encode_frame()),
-                GraphicsFrame::Delete(ImageDelete { target: b'I', id: 8, placement: 0 }.encode()),
-            ]);
+            record_ordered_output(
+                &mut st,
+                b"",
+                &[
+                    GraphicsFrame::Image(changing.encode_frame()),
+                    GraphicsFrame::Place(place.encode_frame()),
+                    GraphicsFrame::Delete(
+                        ImageDelete {
+                            target: b'I',
+                            id: 8,
+                            placement: 0,
+                        }
+                        .encode(),
+                    ),
+                ],
+            );
         }
         // Cursor addressing is non-scrolling, so the original anchor remains.
         record_output(&mut st, &b"\x1b[1;1H".repeat(RING_CAP / 6 + 1));
         assert_eq!(st.ring.len, RING_CAP - (RING_CAP % 6));
         let mut messages = Vec::new();
         st.ring.replay(&mut |msg| messages.push(msg));
-        let start = messages.iter().position(|m| matches!(m, DaemonMsg::GraphicsReset)).unwrap();
+        let start = messages
+            .iter()
+            .position(|m| matches!(m, DaemonMsg::GraphicsReset))
+            .unwrap();
         let snapshot = &messages[start..];
         assert!(snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: false, row: 2, col: 4, image: false, frame } if Placement::decode_frame(frame).is_some_and(|p| p.id == 7 && p.placement == 1))));
         assert!(!snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { frame, image: false, .. } if Placement::decode_frame(frame).is_some_and(|p| p.id == 8))));
@@ -5015,7 +5061,10 @@ mod tests {
         replay_state(&st, &tx, false);
         drop(tx);
         let messages: Vec<_> = rx.into_iter().collect();
-        let reset = messages.iter().position(|msg| matches!(msg, DaemonMsg::GraphicsReset)).unwrap();
+        let reset = messages
+            .iter()
+            .position(|msg| matches!(msg, DaemonMsg::GraphicsReset))
+            .unwrap();
         let events: Vec<_> = messages[..reset]
             .iter()
             .filter(|msg| {
@@ -5038,7 +5087,11 @@ mod tests {
         );
         let snapshot = &messages[reset + 1..];
         assert!(snapshot.iter().any(|m| matches!(m, DaemonMsg::Image(frame) if Image::decode_frame(frame).is_some_and(|image| image.data == new.data && image.transmit_only))));
-        assert!(!snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { .. })));
+        assert!(
+            !snapshot
+                .iter()
+                .any(|m| matches!(m, DaemonMsg::GraphicsAnchor { .. }))
+        );
         assert!(matches!(snapshot.last(), Some(DaemonMsg::GraphicsEnd)));
     }
 

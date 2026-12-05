@@ -4048,10 +4048,20 @@ mod image_anchor_tests {
         use tty7_core::core::kitty_graphics::ImageDelete;
         crate::core::config::pin_test_config_dir();
         let (client, mut daemon) = socket_pair();
-        let terminal = RemoteTerminal::from_stream_with(client, TermSize::new(20, 10), Vec::new(), PtySource::Raw).unwrap();
+        let terminal = RemoteTerminal::from_stream_with(
+            client,
+            TermSize::new(20, 10),
+            Vec::new(),
+            PtySource::Raw,
+        )
+        .unwrap();
         let mut parser = GraphicsParser::new();
-        let Some(Event::Image(seed)) = parser.feed(b"Ga=t,f=32,s=1,v=1,i=1;/wAA/w==") else { panic!("seed") };
-        let Some(Event::Place(place)) = parser.feed(b"Ga=p,i=1,p=1,c=1,r=1") else { panic!("placement") };
+        let Some(Event::Image(seed)) = parser.feed(b"Ga=t,f=32,s=1,v=1,i=1;/wAA/w==") else {
+            panic!("seed")
+        };
+        let Some(Event::Place(place)) = parser.feed(b"Ga=p,i=1,p=1,c=1,r=1") else {
+            panic!("placement")
+        };
         let mut messages = vec![DaemonMsg::GraphicsReset];
         for id in 1..=6 {
             let mut seed = seed.clone();
@@ -4061,7 +4071,13 @@ mod image_anchor_tests {
             messages.push(DaemonMsg::Image(frame));
             let mut place = place;
             place.id = id;
-            messages.push(DaemonMsg::GraphicsAnchor { alt: false, row: id as i64 - 3, col: id, image: false, frame: place.encode_frame() });
+            messages.push(DaemonMsg::GraphicsAnchor {
+                alt: false,
+                row: id as i64 - 3,
+                col: id,
+                image: false,
+                frame: place.encode_frame(),
+            });
         }
         let mut alt_seed = seed.clone();
         alt_seed.id = 20;
@@ -4070,21 +4086,46 @@ mod image_anchor_tests {
         messages.push(DaemonMsg::Image(frame));
         let mut alt_place = place;
         alt_place.id = 20;
-        messages.push(DaemonMsg::GraphicsAnchor { alt: true, row: -1, col: 9, image: false, frame: alt_place.encode_frame() });
+        messages.push(DaemonMsg::GraphicsAnchor {
+            alt: true,
+            row: -1,
+            col: 9,
+            image: false,
+            frame: alt_place.encode_frame(),
+        });
         let mut anonymous = seed.clone();
         anonymous.id = 0;
         anonymous.transmit_only = false;
-        messages.push(DaemonMsg::GraphicsAnchor { alt: true, row: 2, col: 3, image: true, frame: anonymous.encode_frame() });
+        messages.push(DaemonMsg::GraphicsAnchor {
+            alt: true,
+            row: 2,
+            col: 3,
+            image: true,
+            frame: anonymous.encode_frame(),
+        });
         messages.push(DaemonMsg::GraphicsEnd);
-        messages.push(DaemonMsg::DeleteImage(ImageDelete { target: b'I', id: 1, placement: 0 }.encode()));
+        messages.push(DaemonMsg::DeleteImage(
+            ImageDelete {
+                target: b'I',
+                id: 1,
+                placement: 0,
+            }
+            .encode(),
+        ));
         let mut wire = Vec::new();
-        for msg in messages { msg.encode(&mut wire).unwrap(); }
+        for msg in messages {
+            msg.encode(&mut wire).unwrap();
+        }
         daemon.write_all(&wire).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let primary = terminal.images.for_screen(false).snapshot();
             let alternate = terminal.images.for_screen(true).snapshot();
-            if primary.len() == 5 && primary.iter().any(|p| p.id == 6) && primary.iter().all(|p| p.id != 1) && alternate.len() == 2 {
+            if primary.len() == 5
+                && primary.iter().any(|p| p.id == 6)
+                && primary.iter().all(|p| p.id != 1)
+                && alternate.len() == 2
+            {
                 for image in primary {
                     assert_eq!(image.anchor_row, image.id as i64 - 3);
                     assert_eq!(image.anchor_col, image.id as usize);
@@ -4095,7 +4136,10 @@ mod image_anchor_tests {
                 assert_eq!((anonymous.anchor_row, anonymous.anchor_col), (2, 3));
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "snapshot or live delete timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "snapshot or live delete timed out"
+            );
             std::thread::yield_now();
         }
     }

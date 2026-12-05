@@ -243,14 +243,30 @@ impl ImageStore {
         };
         let img = &frame.img;
         let placed = PlacedImage {
-            data, anchor_row: frame.anchor_row, anchor_col: frame.anchor_col,
-            width_px, height_px, cols: img.cols, rows: img.rows,
-            src_x: img.src_x, src_y: img.src_y, src_w: img.src_w, src_h: img.src_h,
-            cell_x: img.cell_x, cell_y: img.cell_y, z_index: img.z_index,
-            id: img.id, placement: img.placement, key: 0,
+            data,
+            anchor_row: frame.anchor_row,
+            anchor_col: frame.anchor_col,
+            width_px,
+            height_px,
+            cols: img.cols,
+            rows: img.rows,
+            src_x: img.src_x,
+            src_y: img.src_y,
+            src_w: img.src_w,
+            src_h: img.src_h,
+            cell_x: img.cell_x,
+            cell_y: img.cell_y,
+            z_index: img.z_index,
+            id: img.id,
+            placement: img.placement,
+            key: 0,
             painted: Arc::new(AtomicBool::new(false)),
         };
-        if img.transmit_only { self.file(placed); } else { self.place(placed); }
+        if img.transmit_only {
+            self.file(placed);
+        } else {
+            self.place(placed);
+        }
         true
     }
 
