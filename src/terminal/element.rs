@@ -100,6 +100,33 @@ pub struct TermLayout {
     hitbox: Hitbox,
 }
 
+// Match PlacedImage::source_blit's clamping and its one-pixel floor.
+fn image_span(total: u32, origin: u32, extent: u32, cells: u32, cell_px: f32) -> f32 {
+    if cells > 0 {
+        return cells as f32;
+    }
+    let remaining = total - origin.min(total);
+    let selected = if extent == 0 {
+        remaining
+    } else {
+        extent.min(remaining)
+    }
+    .max(1);
+    (selected as f32 / cell_px).round().max(1.)
+}
+
+fn image_in_view(
+    screen_row: i64,
+    span_rows: f32,
+    cell_y: i32,
+    scale: f32,
+    line_height: f32,
+    rows: usize,
+) -> bool {
+    let top = screen_row as f32 + cell_y as f32 / scale / line_height;
+    top + span_rows > 0. && top < rows as f32
+}
+
 fn pack_rgb(c: Rgb) -> u32 {
     (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
 }
@@ -1809,6 +1836,7 @@ pub(super) struct GridSnapshot {
     /// anchor_row - history_size + display_offset.
     display_offset: i32,
     history_size: usize,
+    alt_screen: bool,
 }
 
 impl GridSnapshot {
@@ -1854,6 +1882,7 @@ impl TerminalElement {
         let mut any_selected = false;
         let display_offset;
         let history_size;
+        let alt_screen;
         let prompt_shape = self.prompt_cursor_shape(cx);
         {
             let mut palette = self.view.read(cx).terminal.palette;
@@ -1887,6 +1916,7 @@ impl TerminalElement {
             // previous frame's cells intact for the caller to paint again.
             buf.clear();
             buf.resize(rows * cols, RenderCell::default());
+            alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
             let content = term.renderable_content();
             display_offset = content.display_offset as i32;
             history_size = term.grid().history_size();
@@ -1990,6 +2020,7 @@ impl TerminalElement {
             any_current,
             display_offset,
             history_size,
+            alt_screen,
         })
     }
 
@@ -2424,7 +2455,12 @@ impl Element for TerminalElement {
         // absolute scrollback row (recorded when its command arrived in-stream);
         // map that back to a screen row with the snapshot's scroll state and
         // drop anything scrolled out of the viewport.
-        let image_store = self.view.read(cx).terminal.images();
+        let image_store = self
+            .view
+            .read(cx)
+            .terminal
+            .images()
+            .for_screen(snap.alt_screen);
         // Take the retired list *before* the snapshot. The decode worker runs on
         // its own thread and can retire a frame between the two calls; taking
         // retired second would hand us a list containing an image the snapshot
@@ -2454,6 +2490,83 @@ impl Element for TerminalElement {
                     c.match_current
                 });
             }
+            // Negative z-index images sit behind glyphs; nonnegative images sit above.
+            let scale = window.scale_factor();
+            let scale = if scale.is_finite() && scale > 0. {
+                scale
+            } else {
+                1.
+            };
+            let paint_images = |window: &mut Window, behind: bool| {
+                for img in images.iter().filter(|img| (img.z_index < 0) == behind) {
+                    // Natural spans use the selected source pixels and the same
+                    // rounded device-pixel cell size reported to the child. Derive
+                    // them at paint time to follow zoom and display-scale changes.
+                    let round_w = (geom.cell_width.as_f32() * scale).round().max(1.);
+                    let round_h = (geom.line_height.as_f32() * scale).round().max(1.);
+                    let span_cols =
+                        image_span(img.width_px, img.src_x, img.src_w, img.cols, round_w);
+                    let span_rows =
+                        image_span(img.height_px, img.src_y, img.src_h, img.rows, round_h);
+                    let screen_row =
+                        img.anchor_row - snap.history_size as i64 + snap.display_offset as i64;
+                    if !image_in_view(
+                        screen_row,
+                        span_rows,
+                        img.cell_y,
+                        scale,
+                        geom.line_height.as_f32(),
+                        geom.rows,
+                    ) {
+                        continue;
+                    }
+                    if !image_store.claim_for_paint(img) {
+                        continue;
+                    }
+                    // `X=`/`Y=` shift the placement inside its first cell, in screen
+                    // pixels; the scene is in logical pixels.
+                    let top = geom.origin.y
+                        + geom.line_height * screen_row as f32
+                        + px(img.cell_y as f32 / scale);
+                    let left = geom.origin.x
+                        + geom.cell_width * img.anchor_col as f32
+                        + px(img.cell_x as f32 / scale);
+                    let band = Bounds {
+                        origin: point(left, top),
+                        size: size(geom.cell_width * span_cols, geom.line_height * span_rows),
+                    };
+                    // `x=`/`y=`/`w=`/`h=` crop the source, which is how a sender that
+                    // scrolls a tall image keeps it from drawing past the row it
+                    // anchored at. [`PlacedImage::source_blit`] maps that region into
+                    // the band and asks for the whole bitmap offset back by the crop's
+                    // origin; clipping the blit to the band shows only the region. The
+                    // crop needs no second bitmap, and without one this reduces to
+                    // painting the image into the band exactly as before.
+                    let (offset, blit) = img.source_blit(band.size);
+                    let full = Bounds {
+                        origin: point(left + offset.x, top + offset.y),
+                        size: blit,
+                    };
+                    window.with_content_mask(Some(ContentMask { bounds: band }), |window| {
+                        let _ = window.paint_image(
+                            full,
+                            Corners::default(),
+                            img.data.clone(),
+                            0,
+                            false,
+                        );
+                    });
+                    // A bitmap is a single layer, so its dim cannot come from the
+                    // pre-blended palette; blend the image itself toward the under
+                    // the same way the surrounding cells are blended.
+                    if dim < 1. {
+                        let mut c: Hsla = under.into();
+                        c.a = 1. - dim;
+                        window.paint_quad(fill(band, c));
+                    }
+                }
+            };
+            paint_images(window, true);
             paint_glyphs(
                 window,
                 cx,
@@ -2466,69 +2579,7 @@ impl Element for TerminalElement {
             );
             let scale = window.scale_factor();
             paint_special_underlines(window, &geom, &buf, scale);
-            // Kitty-graphics images, painted over the placeholder cells they
-            // occupy. `anchor_row` is absolute (measured from the top of
-            // scrollback); convert it to a screen row with the same scroll state
-            // `build_grid` captured. Rows spanning past the viewport top/bottom
-            // are clipped by the surrounding content mask.
-            //
-            // Sizing: per the kitty spec, an image with no `c=`/`r=` is shown at
-            // its natural size — one image pixel per terminal *device* pixel. A
-            // sender like terminal-browser renders its frame to exactly fill the
-            // pixel area we reported to the child via `ws_xpixel`/`ws_ypixel`,
-            // which the daemon sets to `cols × round(cell_w × scale)` /
-            // `rows × round(cell_h × scale)` — the cell size in *device* pixels
-            // (see `set_grid_size`). So the frame is at device resolution; to map
-            // it back to a cell span we divide by that *same* device cell size,
-            // `round(cell_logical × scale)`. Painting the resulting cell-span
-            // bounds (in logical px) lets gpui blit the device-resolution bitmap
-            // ~1:1 on the framebuffer — sharp, and the right size — instead of
-            // upscaling a half-resolution one. Deriving here, not at placement,
-            // keeps it correct across font-size / zoom / display-scale changes.
-            let scale = window.scale_factor();
-            let scale = if scale.is_finite() && scale > 0. {
-                scale
-            } else {
-                1.
-            };
-            for img in &images {
-                let round_w = (geom.cell_width.as_f32() * scale).round().max(1.);
-                let round_h = (geom.line_height.as_f32() * scale).round().max(1.);
-                let span_cols = if img.cols > 0 {
-                    img.cols as f32
-                } else {
-                    (img.width_px as f32 / round_w).round().max(1.)
-                };
-                let span_rows = if img.rows > 0 {
-                    img.rows as f32
-                } else {
-                    (img.height_px as f32 / round_h).round().max(1.)
-                };
-                let screen_row =
-                    img.anchor_row - snap.history_size as i64 + snap.display_offset as i64;
-                // Fully above or below the viewport: nothing visible to paint.
-                if screen_row + span_rows as i64 <= 0 || screen_row >= geom.rows as i64 {
-                    continue;
-                }
-                if !image_store.claim_for_paint(img) {
-                    continue;
-                }
-                let top = geom.origin.y + geom.line_height * screen_row as f32;
-                let left = geom.origin.x + geom.cell_width * img.anchor_col as f32;
-                let bounds = Bounds {
-                    origin: point(left, top),
-                    size: size(geom.cell_width * span_cols, geom.line_height * span_rows),
-                };
-                let _ = window.paint_image(bounds, Corners::default(), img.data.clone(), 0, false);
-                // A bitmap is a single layer, so its dim cannot come from the
-                // pre-blended palette; blend the image itself toward the under
-                // the same way the surrounding cells are blended.
-                if dim < 1. {
-                    let mut c: Hsla = under.into();
-                    c.a = 1. - dim;
-                    window.paint_quad(fill(bounds, c));
-                }
-            }
+            paint_images(window, false);
             // Evict superseded / deleted frames from the sprite atlas. Without
             // this a browser re-transmitting at 60fps would leak one GPU tile per
             // frame, growing the atlas without bound until the compositor stalls.
@@ -2666,6 +2717,24 @@ fn drag_overshoot(y: Pixels, bounds: Bounds<Pixels>, line_height: Pixels) -> f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_natural_span_uses_clamped_source_crop() {
+        assert_eq!(image_span(200, 0, 0, 0, 10.), 20.);
+        assert_eq!(image_span(200, 40, 60, 0, 10.), 6.);
+        assert_eq!(image_span(200, 40, 0, 0, 10.), 16.);
+        assert_eq!(image_span(200, 170, 100, 0, 10.), 3.);
+        assert_eq!(image_span(200, 250, 0, 0, 10.), 1.);
+        assert_eq!(image_span(200, 40, 60, 9, 10.), 9.);
+    }
+
+    #[test]
+    fn image_visibility_includes_subcell_offset() {
+        assert!(!image_in_view(-1, 1., 0, 1., 10., 20));
+        assert!(image_in_view(-1, 1., 1, 1., 10., 20));
+        assert!(!image_in_view(20, 1., 0, 1., 10., 20));
+        assert!(image_in_view(20, 1., -1, 1., 10., 20));
+    }
 
     fn caret_colors() -> PaintColors {
         PaintColors {

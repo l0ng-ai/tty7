@@ -4211,10 +4211,8 @@ impl TerminalView {
         // behind the term's back would leave pointing at rows that no longer
         // exist.
         self.terminal.term.lock().clear_screen(ClearMode::Saved);
-        // Image placements are anchored in absolute scrollback rows, so the
-        // rows we just discarded moved every anchor. Drop them; the daemon does
-        // not replay out-of-band image frames, so a browser redraws on its next
-        // transmit (same reasoning as the reattach path in `adopt_relink`).
+        // Image placements use absolute scrollback rows, so the discarded rows
+        // invalidate their anchors. Drop them and request a redraw.
         self.terminal.images().clear();
         self.scroll_frac = 0.;
         self.terminal.write(vec![0x0c_u8]);
@@ -12055,19 +12053,15 @@ mod gpui_tests {
     /// A 1x1 red placement anchored at an absolute scrollback row, built the way
     /// the decode worker hands one to the store.
     fn placed_at(anchor_row: i64) -> crate::terminal::images::PlacedImage {
-        use tty7_core::core::kitty_graphics::{Image, WireFormat};
+        use tty7_core::core::kitty_graphics::Image;
 
         let mut img = Image {
             id: 1,
-            number: 0,
-            placement: 0,
             width: 1,
             height: 1,
-            cols: 0,
-            rows: 0,
             data: vec![0xff, 0x00, 0x00, 0xff],
-            format: WireFormat::Rgba,
             compressed: false,
+            ..Image::default()
         };
         let (data, width_px, height_px) = crate::terminal::images::decode(&mut img).unwrap();
         crate::terminal::images::PlacedImage {
@@ -12078,8 +12072,16 @@ mod gpui_tests {
             height_px,
             cols: 0,
             rows: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
             id: 1,
             placement: 0,
+            key: 0,
             painted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
