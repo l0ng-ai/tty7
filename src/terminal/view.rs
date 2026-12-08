@@ -442,6 +442,10 @@ pub struct TerminalView {
     /// root while the shell sits in a member crate.
     link_repo_root: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>,
     link_repo_root_pending: bool,
+    /// Directories a click's hunt found a relative path measured from, newest
+    /// first, and the host they are on. Tried after the pane's own roots so
+    /// the next path the same program prints underlines without a hunt.
+    link_learned_roots: (crate::ui::host_ops::HostId, Vec<std::path::PathBuf>),
     /// The verdict of `should_show_context_menu` for the most recent right
     /// mouse-down, latched so the menu builder — which gpui-component runs on a
     /// deferred callback, one turn after the click — can still see the
@@ -2043,6 +2047,7 @@ impl TerminalView {
             link_probes: Default::default(),
             link_repo_root: None,
             link_repo_root_pending: false,
+            link_learned_roots: (crate::ui::host_ops::HostId::LOCAL, Vec::new()),
             context_menu_allowed: true,
             menu_link: None,
             scroll_debt: 0.,
@@ -6661,6 +6666,9 @@ impl TerminalView {
                 ..,
             ) => self.open_file_link(path, line, column, is_dir, window, cx),
             LinkAt::Unresolved { candidate, pending } => {
+                if !pending && self.hunt_link(&candidate, window, cx) {
+                    return true;
+                }
                 return self.report_unresolved_link(&candidate, pending, window, cx);
             }
             LinkAt::None => return false,
@@ -6801,6 +6809,72 @@ impl TerminalView {
         if let Err(e) = outcome {
             self.warn_file_open_failed(&path, &e, window, cx);
         }
+    }
+
+    /// Goes looking for a relative path none of the pane's roots hold, and
+    /// opens it once found - see [`super::link_hunt`]. Returns whether a hunt
+    /// was started; when it comes back empty it reports the miss itself.
+    fn hunt_link(
+        &mut self,
+        candidate: &super::search::FileCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let roots = self.link_roots(cx);
+        let repo_root = match (&self.link_repo_root, roots.cwd()) {
+            (Some((asked_for, root)), Some(cwd)) if asked_for == cwd => root.clone(),
+            _ => None,
+        };
+        let style = roots.style;
+        let Some(hunt) = super::link_hunt::LinkHunt::new(candidate, &roots, repo_root) else {
+            return false;
+        };
+        let Some(host) = self.host(cx) else {
+            return false;
+        };
+        let host_id = self.host_id;
+        let candidate = candidate.clone();
+        crate::ui::host_ops::HostOps::run_in(
+            host,
+            window,
+            cx,
+            move |h| hunt.run(&mut super::link_hunt::HostHuntFs { host: h, style }),
+            move |view, found, window, cx| {
+                // The pane may have been pointed at another host while the hunt
+                // ran; a path found on the old one means nothing on the new.
+                if view.host_id != host_id {
+                    return;
+                }
+                let Some(found) = found else {
+                    view.report_unresolved_link(&candidate, false, window, cx);
+                    return;
+                };
+                view.learn_link_root(found.base);
+                view.recompute_link_hover(cx);
+                view.open_file_link(
+                    found.path,
+                    candidate.line,
+                    candidate.column,
+                    found.is_dir,
+                    window,
+                    cx,
+                );
+            },
+        );
+        true
+    }
+
+    /// Keeps `base` as a root for this pane's relative paths, newest first.
+    fn learn_link_root(&mut self, base: std::path::PathBuf) {
+        const MAX_LEARNED_ROOTS: usize = 4;
+        let (host, roots) = &mut self.link_learned_roots;
+        if *host != self.host_id {
+            *host = self.host_id;
+            roots.clear();
+        }
+        roots.retain(|root| *root != base);
+        roots.insert(0, base);
+        roots.truncate(MAX_LEARNED_ROOTS);
     }
 
     /// Says why a path-shaped token did not open anything.
@@ -7161,6 +7235,15 @@ impl TerminalView {
             && *root != cwd
         {
             dirs.push(root.clone());
+        }
+        // Where earlier clicks found this pane's paths measured from: a coding
+        // agent keeps printing from the same repository it was working in.
+        if self.link_learned_roots.0 == self.host_id {
+            for root in &self.link_learned_roots.1 {
+                if !dirs.contains(root) {
+                    dirs.push(root.clone());
+                }
+            }
         }
         super::search::LinkRoots {
             dirs,
