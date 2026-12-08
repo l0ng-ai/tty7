@@ -62,7 +62,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The CLI resize e2e no longer fails on a correct capture** —
+- **Clicking a path an agent printed from another folder opens it** - A
+  relative path was only looked up under the pane's directory and its
+  repository, so a coding agent started in one repository and working in the
+  one beside it printed paths that a Ctrl/Cmd-click answered with "nothing by
+  that name". A click that misses both now searches the folders above the
+  pane's directory, the pane's directory and repository (for a file whose path
+  ends in what was printed), and the folders beside the repository, and opens
+  the first match. The folder it was found under becomes an extra root for that
+  pane, so the agent's later paths underline without a search.
+
+- **The CLI resize e2e no longer fails on a correct capture** -
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell
   repainted after a resize, that restore (`?1004h` from ConPTY, `?2004h` from

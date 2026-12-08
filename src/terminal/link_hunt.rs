@@ -119,12 +119,12 @@ impl LinkHunt {
     }
 
     pub fn run(&self, fs: &mut dyn HuntFs) -> Option<Found> {
-        self.from_ancestors(fs)
-            .or_else(|| self.from_subtrees(fs))
-            .or_else(|| self.from_siblings(fs))
+        self.in_ancestors(fs)
+            .or_else(|| self.in_subtrees(fs))
+            .or_else(|| self.in_siblings(fs))
     }
 
-    fn from_ancestors(&self, fs: &mut dyn HuntFs) -> Option<Found> {
+    fn in_ancestors(&self, fs: &mut dyn HuntFs) -> Option<Found> {
         let rel = self.rel();
         let mut dir = parent(self.style, &self.cwd);
         for _ in 0..MAX_ANCESTORS {
@@ -141,7 +141,7 @@ impl LinkHunt {
         None
     }
 
-    fn from_subtrees(&self, fs: &mut dyn HuntFs) -> Option<Found> {
+    fn in_subtrees(&self, fs: &mut dyn HuntFs) -> Option<Found> {
         let name = self.parts.last()?;
         let roots = std::iter::once(&self.cwd).chain(self.repo_root.as_ref());
         for root in roots {
@@ -157,7 +157,7 @@ impl LinkHunt {
         None
     }
 
-    fn from_siblings(&self, fs: &mut dyn HuntFs) -> Option<Found> {
+    fn in_siblings(&self, fs: &mut dyn HuntFs) -> Option<Found> {
         let home = self.repo_root.as_ref().unwrap_or(&self.cwd);
         let parent = parent(self.style, home)?;
         let rel = self.rel();
@@ -410,10 +410,7 @@ mod tests {
     fn a_subdirectory_of_the_repository_beats_a_neighbour() {
         // `src/main.rs` printed by a tool in a member crate is that crate's,
         // even though the repository next door has one at its root.
-        let mut fs = FakeFs::new(&[
-            "/r/app/crates/cli/src/main.rs",
-            "/r/other/src/main.rs",
-        ]);
+        let mut fs = FakeFs::new(&["/r/app/crates/cli/src/main.rs", "/r/other/src/main.rs"]);
         let found = hunt("/r/app", Some("/r/app"), "src/main.rs", &mut fs).expect("found");
         assert_eq!(found.path, PathBuf::from("/r/app/crates/cli/src/main.rs"));
         assert_eq!(found.base, PathBuf::from("/r/app/crates/cli"));
@@ -422,18 +419,12 @@ mod tests {
     #[test]
     fn a_name_match_must_carry_the_whole_printed_path() {
         let mut fs = FakeFs::new(&["/r/app/docs/notes/deep-dive.md"]);
-        assert_eq!(
-            hunt("/r/app", None, "research/deep-dive.md", &mut fs),
-            None
-        );
+        assert_eq!(hunt("/r/app", None, "research/deep-dive.md", &mut fs), None);
     }
 
     #[test]
     fn siblings_are_measured_from_the_repository_not_a_subdirectory() {
-        let mut fs = FakeFs::new(&[
-            "/r/app/src/lib.rs",
-            "/r/notes/round-2/plan.md",
-        ]);
+        let mut fs = FakeFs::new(&["/r/app/src/lib.rs", "/r/notes/round-2/plan.md"]);
         let found = hunt("/r/app/src", Some("/r/app"), "round-2/plan.md", &mut fs).expect("found");
         assert_eq!(found.path, PathBuf::from("/r/notes/round-2/plan.md"));
     }
@@ -450,8 +441,18 @@ mod tests {
     #[test]
     fn tokens_not_worth_a_hunt() {
         let r = roots("/r/app");
-        for printed in ["/etc/hosts", "~/notes/a.md", "../x/y.md", "README.md", "./README.md"] {
-            assert_eq!(LinkHunt::new(&candidate(printed), &r, None), None, "{printed}");
+        for printed in [
+            "/etc/hosts",
+            "~/notes/a.md",
+            "../x/y.md",
+            "README.md",
+            "./README.md",
+        ] {
+            assert_eq!(
+                LinkHunt::new(&candidate(printed), &r, None),
+                None,
+                "{printed}"
+            );
         }
         assert!(LinkHunt::new(&candidate("./docs/a.md"), &r, None).is_some());
         assert_eq!(
@@ -473,7 +474,10 @@ mod tests {
             parent(PathStyle::Windows, Path::new(r"C:\Users\Owner\repo")),
             Some(PathBuf::from(r"C:\Users\Owner"))
         );
-        assert_eq!(parent(PathStyle::Windows, Path::new(r"\\srv\share\proj")), None);
+        assert_eq!(
+            parent(PathStyle::Windows, Path::new(r"\\srv\share\proj")),
+            None
+        );
     }
 
     #[test]
