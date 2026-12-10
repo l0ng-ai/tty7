@@ -35,8 +35,9 @@ below it, each with an Unpair button.
 Whichever daemon is running starts the gateway as its own child process and
 stops it with the switch. `tty7-app --daemon` runs itself as
 `tty7-app --mobile-gateway`. The lean `tty7-server` runs a `tty7-gateway`
-from beside it or on PATH, and without one it says so in Settings. The gateway
-exits when its daemon does, so an update never leaves an old one running.
+from beside it or on PATH, else the `tty7-app` beside it, and with neither it
+says so in Settings. The gateway exits when its daemon does, so an update
+never leaves an old one running.
 
 Without the GUI, the same gateway runs from the command line. It shares the
 state in `<config dir>/mobile/`, so the two never run at once:

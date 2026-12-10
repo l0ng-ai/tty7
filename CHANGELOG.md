@@ -62,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Phone access works under `tty7-server` from the Linux tarball** — The
+  lean `tty7-server` now falls back to the `tty7-app` beside it
+  (`tty7-app --mobile-gateway`) when there is no `tty7-gateway` beside it or on
+  PATH, so turning on
+  Allow phone access no longer fails on a machine that has only the tarball
+  (#1354).
+
 - **The CLI resize e2e no longer fails on a correct capture** —
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell
