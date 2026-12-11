@@ -4454,6 +4454,16 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_session_start_captures_the_id_before_the_first_prompt() {
+        for field in ["conversationId", "conversation_id", "session_id"] {
+            let payload = serde_json::json!({ (field): "c-1", "cwd": "/repo" }).to_string();
+            let event = round_trip("antigravity", "session-start", &payload);
+            assert_eq!(event.session_id.as_deref(), Some("c-1"));
+            assert_eq!(event.cwd.as_deref(), Some(Path::new("/repo")));
+        }
+    }
+
+    #[test]
     fn antigravity_payloads_map_onto_turns() {
         let first = r#"{"conversationId":"c-1","invocationNum":0,"workspacePaths":["/repo"]}"#;
         let later = r#"{"conversationId":"c-1","invocationNum":2,"workspacePaths":["/repo"]}"#;

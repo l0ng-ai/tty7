@@ -29,9 +29,9 @@ ships a newer hook.
 </Note>
 
 <Note>
-  Antigravity has no session-start or permission event, so its pane goes
-  straight from no dot to working on the first model call, and a pending
-  permission prompt shows as working rather than amber. Its hooks live in a
+  Antigravity versions that send `SessionStart` let tty7 capture the session ID
+  before the first model call. A pending permission prompt still shows as
+  working. Its hooks live in a
   `tty7` set inside `~/.gemini/config/hooks.json`, beside any sets of your own.
 </Note>
 
