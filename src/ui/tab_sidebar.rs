@@ -132,6 +132,21 @@ mod row_metrics {
         }
     }
 
+    /// Where a drag picked a group up, in the coordinates `Reorder` measures
+    /// the group in. The drag starts on the header, which a card sets in by
+    /// its border and padding, while the recorded slot is the card's outer
+    /// edge; a plain section's header starts where its block does.
+    pub(super) fn card_grab(
+        grab: gpui::Point<gpui::Pixels>,
+        carded: bool,
+    ) -> gpui::Point<gpui::Pixels> {
+        let inset = gpui::px(CARD_BORDER + CARD_PAD);
+        match carded {
+            true => gpui::point(grab.x + inset, grab.y + inset),
+            false => grab,
+        }
+    }
+
     /// What a row can spend on text, before the badge is taken out.
     pub(super) const fn text_budget(width: f32) -> f32 {
         width - BORDER - 2. * LIST_PAD - 2. * ROW_PAD - AVATAR - GAP
@@ -1384,7 +1399,7 @@ impl Tty7App {
                                     slots.borrow().clone(),
                                     Axis::Vertical,
                                     px(gap),
-                                    grab,
+                                    row_metrics::card_grab(grab, carded),
                                 );
                                 // An auto header says which group it is, so
                                 // letting it go above the divider can pin it.
@@ -4683,6 +4698,19 @@ mod tests {
             row_metrics::text_budget(260.) - 10.
         );
         assert_eq!(row_metrics::inner_width(260., false), 260.);
+    }
+
+    /// A drag picks a group up by its header, but `Reorder` measures the
+    /// group by its card: the grab has to be moved out by the card's inset,
+    /// or the card jumps down by it the moment the drag starts.
+    #[test]
+    fn a_cards_header_grab_is_measured_from_the_card() {
+        let grab = gpui::point(px(30.), px(7.));
+        assert_eq!(
+            row_metrics::card_grab(grab, true),
+            gpui::point(px(35.), px(12.))
+        );
+        assert_eq!(row_metrics::card_grab(grab, false), grab);
     }
 
     #[test]

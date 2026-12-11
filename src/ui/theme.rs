@@ -1189,9 +1189,16 @@ mod tests {
             assert_eq!(rail_card_fill(cx), base);
             #[cfg(target_os = "windows")]
             {
-                cx.global_mut::<Config>().window_backdrop =
-                    crate::core::config::WindowBackdrop::Acrylic;
-                assert!(rail_card_fill(cx).a < 1.0);
+                let backdrop = crate::core::config::WindowBackdrop::Acrylic;
+                cx.global_mut::<Config>().window_backdrop = backdrop;
+                // Acrylic needs build 17763; below it the window falls back
+                // to plain translucency and the card stays opaque.
+                let blur = cx.global::<Config>().window_blur.unwrap_or(theme.blur);
+                if material_active(backdrop, blur) {
+                    assert!(rail_card_fill(cx).a < 1.0);
+                } else {
+                    assert_eq!(rail_card_fill(cx), base);
+                }
             }
 
             // Wherever it runs, the card follows the rail's rule.
