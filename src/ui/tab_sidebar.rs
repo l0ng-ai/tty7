@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use std::path::{Path, PathBuf};
 
-use crate::core::config::Config;
+use crate::core::config::{Config, SidebarGroupStyle};
 use crate::core::group_key::{
     AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
     place,
@@ -54,6 +54,20 @@ const ROW_HEIGHT_TWO_LINE: f32 = 42.;
 
 /// The air between two groups — what makes a group a group without a box.
 const GROUP_GAP: f32 = 16.;
+
+/// The air between two group cards. The card's own edge already says where
+/// one group ends, so the full `GROUP_GAP` on top of it would leave the
+/// column looking spaced out rather than grouped.
+const CARDS_GROUP_GAP: f32 = 8.;
+
+/// The air between two groups in `style`: the list's gap, the one a header
+/// drag measures its neighbours across, and the one the divider sits in.
+fn group_gap(style: SidebarGroupStyle) -> f32 {
+    match style {
+        SidebarGroupStyle::Plain => GROUP_GAP,
+        SidebarGroupStyle::Cards => CARDS_GROUP_GAP,
+    }
+}
 
 /// A group heading's line.
 const HEADER_HEIGHT: f32 = 22.;
@@ -104,6 +118,19 @@ mod row_metrics {
     /// The chevron a header opens with, and the pin that marks a folder
     /// group: both `xsmall` icons, which resolve to 12px.
     pub(super) const HEADER_ICON: f32 = 12.;
+    /// `border_1` on a group card.
+    pub(super) const CARD_BORDER: f32 = 1.;
+    /// The padding a group card keeps around its header and rows.
+    pub(super) const CARD_PAD: f32 = 4.;
+
+    /// The width a row or header inside a section really has: a card's
+    /// border and padding come off both sides, and a plain section has none.
+    pub(super) const fn inner_width(width: f32, carded: bool) -> f32 {
+        match carded {
+            true => width - 2. * (CARD_BORDER + CARD_PAD),
+            false => width,
+        }
+    }
 
     /// What a row can spend on text, before the badge is taken out.
     pub(super) const fn text_budget(width: f32) -> f32 {
@@ -262,6 +289,8 @@ impl Tty7App {
         let sf = cx.global::<crate::ui::presets::Surfaces>().rail;
         let show_badges = self.mod_hint_badges;
         let width = self.sidebar_px(window, cx);
+        let group_style = cx.global::<Config>().sidebar_group_style;
+        let gap = group_gap(group_style);
         let query = self.sidebar_search.read(cx).value().trim().to_lowercase();
         // Blanked here, written again from paint: a row filtered out by the
         // search — or hidden with its collapsed group — must leave no rectangle
@@ -301,7 +330,7 @@ impl Tty7App {
             .overflow_y_scroll()
             .px_3()
             .pb(px(20.))
-            .gap(px(GROUP_GAP));
+            .gap(px(gap));
 
         let keys: Rc<Vec<Option<GroupKey>>> = Rc::new(self.sidebar_group_keys(cx));
         let groups = &self.sidebar_groups;
@@ -523,7 +552,7 @@ impl Tty7App {
         let mut reveal_drawn = false;
         for (n, (group_slot, group_ix)) in blocks.into_iter().enumerate() {
             if n == first_unpinned && show_divider {
-                list = list.child(self.sidebar_divider(divider_lit, divider_zone, cx));
+                list = list.child(self.sidebar_divider(divider_lit, divider_zone, gap, cx));
                 divider_drawn = true;
             }
             let section = &sections[group_ix];
@@ -534,6 +563,12 @@ impl Tty7App {
             // never answer to Ungrouped's fold.
             let folded =
                 section.name.is_some() && folds_apply && groups.is_folded(group_key.as_ref());
+            // A card goes around what a header names. A headerless section is
+            // the rest of the list, not a group, and boxing it would make one
+            // up. Everything inside a card measures against the width left
+            // once its border and padding are taken out.
+            let carded = group_style == SidebarGroupStyle::Cards && section.name.is_some();
+            let inner = row_metrics::inner_width(width, carded);
             let mut rows: Vec<ContextMenu<Stateful<Div>>> = Vec::new();
             // The header keeps counting every row the group has; folding only
             // stops them being drawn. Nothing downstream then registers a
@@ -638,7 +673,7 @@ impl Tty7App {
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
                 let label_avail =
-                    (row_metrics::text_budget(width) - badge_extra - zoom_extra - status_extra)
+                    (row_metrics::text_budget(inner) - badge_extra - zoom_extra - status_extra)
                         .max(48.);
                 let title_size = 0.875 * rem;
                 let meta_size = META_REM * rem;
@@ -1278,7 +1313,7 @@ impl Tty7App {
                 // keeps the rest, and each is elided into its share the way a
                 // row already elides its own.
                 let ts = window.text_system();
-                let mut avail = row_metrics::header_budget(width);
+                let mut avail = row_metrics::header_budget(inner);
                 if folded {
                     avail -= row_metrics::HEADER_ICON + row_metrics::META_GAP;
                 }
@@ -1319,7 +1354,7 @@ impl Tty7App {
                     .items_center()
                     .gap_1p5()
                     .px_2()
-                    // The air above a heading is the list's `GROUP_GAP`;
+                    // The air above a heading is the list's group gap;
                     // the heading itself is one short caption line.
                     .h(px(HEADER_HEIGHT))
                     .flex_shrink_0()
@@ -1348,7 +1383,7 @@ impl Tty7App {
                                     slot,
                                     slots.borrow().clone(),
                                     Axis::Vertical,
-                                    px(GROUP_GAP),
+                                    px(gap),
                                     grab,
                                 );
                                 // An auto header says which group it is, so
@@ -1613,17 +1648,31 @@ impl Tty7App {
                             this.new_tab_in_group(GroupKey::Pinned(id), window, cx)
                         }))
                 });
+            let drop_lit =
+                pinned_id.is_some_and(|id| over_group == Some(reorder::Regroup::Into(id)));
             let block = v_flex()
                 .w_full()
                 .gap(px(ROW_GAP))
+                .when(carded, |b| {
+                    b.bg(crate::ui::theme::rail_card_fill(cx))
+                        .border_1()
+                        .border_color(crate::ui::theme::rail_card_border(cx))
+                        .rounded(crate::ui::rounding::CARD_RADIUS)
+                        .p(px(row_metrics::CARD_PAD))
+                        .debug_selector(move || format!("sidebar-group-card-{group_ix}"))
+                })
                 .when(preview.is_some_and(|p| Some(p.from) == slot), |b| {
                     b.opacity(0.75)
                 })
                 .when(lifting_row && !takes_drops, |b| b.opacity(0.4))
-                .when(
-                    pinned_id.is_some_and(|id| over_group == Some(reorder::Regroup::Into(id))),
-                    |b| b.rounded_md().bg(cx.theme().drag_border.opacity(0.15)),
-                )
+                // A card already has an edge to light, and the tint laid over
+                // a plain group would fill it in a second shade of its own.
+                .when(drop_lit && carded, |b| {
+                    b.border_color(cx.theme().drag_border)
+                })
+                .when(drop_lit && !carded, |b| {
+                    b.rounded_md().bg(cx.theme().drag_border.opacity(0.15))
+                })
                 .children(header)
                 .children(rows)
                 .children(empty_row)
@@ -1639,6 +1688,13 @@ impl Tty7App {
                             // looking for somewhere to land finds nothing over
                             // an auto group or over Ungrouped.
                             move |bounds, _window, _cx| {
+                                // An absolute child is laid inside the card's
+                                // border, so the slot grows back by it: a
+                                // drag slides neighbours by the whole card.
+                                let bounds = match carded {
+                                    true => bounds.dilate(px(row_metrics::CARD_BORDER)),
+                                    false => bounds,
+                                };
                                 if let Some(slot) = slot
                                     && let Some(s) = slots.borrow_mut().get_mut(slot)
                                 {
@@ -1681,7 +1737,7 @@ impl Tty7App {
             self.sidebar_reveal.set(None);
         }
         if show_divider && !divider_drawn {
-            list = list.child(self.sidebar_divider(divider_lit, divider_zone, cx));
+            list = list.child(self.sidebar_divider(divider_lit, divider_zone, gap, cx));
         }
 
         // The room under the last row. Right-clicking a row opens that tab's
@@ -1967,7 +2023,7 @@ impl Tty7App {
     /// line at the very top of the list is not something anyone could aim
     /// above. `lit` while letting go would pin the header, or hand a kept tab
     /// back to auto grouping.
-    fn sidebar_divider(&self, lit: bool, zone: bool, cx: &Context<Self>) -> AnyElement {
+    fn sidebar_divider(&self, lit: bool, zone: bool, gap: f32, cx: &Context<Self>) -> AnyElement {
         let bounds = self.sidebar_divider.clone();
         let ink = match (lit, zone) {
             (true, _) => cx.theme().drag_border,
@@ -2003,10 +2059,10 @@ impl Tty7App {
                 true => d.pt(px(4.)).pb(px(2.)),
                 // The rule takes up the gap between two groups instead of
                 // adding one of its own: as a child of the list it would
-                // otherwise sit between two `GROUP_GAP`s, and kept groups
+                // otherwise sit between two group gaps, and kept groups
                 // stood more than twice as far from the rest as groups stand
                 // from each other.
-                false => d.h(px(GROUP_GAP)).my(px(-GROUP_GAP)).justify_center(),
+                false => d.h(px(gap)).my(px(-gap)).justify_center(),
             })
             .child(
                 canvas(move |b, _window, _cx| bounds.set(Some(b)), |_, _, _, _| {})
@@ -4433,11 +4489,201 @@ mod fold_tests {
             );
         });
     }
+
+    /// Switch the rail between plain headings and cards, the way an edit to
+    /// the config does: the live global changes and the next frame reads it.
+    fn set_style(
+        app: &gpui::Entity<Tty7App>,
+        vcx: &mut gpui::VisualTestContext,
+        style: SidebarGroupStyle,
+    ) {
+        app.update(vcx, |_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_group_style = style;
+            cx.set_global(cfg);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+    }
+
+    /// A label group, a repo group and the rest under Ungrouped: three
+    /// sections, every one of them with a header.
+    fn three_headed_sections(app: &gpui::Entity<Tty7App>, vcx: &mut gpui::VisualTestContext) {
+        app.update(vcx, |app, cx| {
+            let work = label(app, "work", cx);
+            app.set_tab_group(0, Some(work), cx);
+            plant_repo(app, 1, "/w/alpha", "/w/alpha", cx);
+            plant_plain(app, 2, "/tmp", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn cards_style_draws_a_card_for_every_headed_section(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        three_headed_sections(&app, &mut vcx);
+        set_style(&app, &mut vcx, SidebarGroupStyle::Cards);
+
+        for card in [
+            "sidebar-group-card-0",
+            "sidebar-group-card-1",
+            "sidebar-group-card-2",
+        ] {
+            assert!(
+                vcx.debug_bounds(card).is_some(),
+                "{card}: the section has a header, so it is a card"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn plain_style_draws_no_cards(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        three_headed_sections(&app, &mut vcx);
+
+        assert!(vcx.debug_bounds("sidebar-group-card-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_headerless_section_gets_no_card(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        app.update(&mut vcx, |app, cx| {
+            let work = label(app, "work", cx);
+            app.set_tab_group(0, Some(work), cx);
+            plant_plain(app, 1, "/tmp", cx);
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_auto_grouping = false;
+            cx.set_global(cfg);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        set_style(&app, &mut vcx, SidebarGroupStyle::Cards);
+
+        assert!(
+            vcx.debug_bounds("sidebar-group-card-0").is_some(),
+            "the pinned group has a header"
+        );
+        assert!(
+            vcx.debug_bounds("sidebar-group-card-1").is_none(),
+            "the flat list below it has none, so nothing to hang a card on"
+        );
+    }
+
+    /// A drag slides its neighbours by the slot it measured, so the slot of a
+    /// card has to be the card, edge included: one border short and every
+    /// crossed card lands two pixels off, then jumps on drop.
+    #[gpui::test]
+    fn a_cards_slot_measures_the_whole_card(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        three_headed_sections(&app, &mut vcx);
+        set_style(&app, &mut vcx, SidebarGroupStyle::Cards);
+
+        let card = vcx
+            .debug_bounds("sidebar-group-card-0")
+            .expect("the pinned group is a card");
+        app.update(&mut vcx, |app, _| {
+            let work = app.sidebar_groups.pinned[0].id;
+            let landing = app.sidebar_group_slots.borrow();
+            let (_, slot) = landing
+                .iter()
+                .find(|(id, _)| *id == work)
+                .expect("the pinned card was recorded");
+            assert_eq!(*slot, card);
+        });
+    }
+
+    #[gpui::test]
+    fn a_folded_group_is_a_card_around_its_header(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        three_headed_sections(&app, &mut vcx);
+        set_style(&app, &mut vcx, SidebarGroupStyle::Cards);
+
+        app.update(&mut vcx, |app, cx| {
+            let work = app.sidebar_groups.pinned[0].id;
+            app.toggle_sidebar_group(Some(&GroupKey::Pinned(work)), cx)
+        });
+        vcx.run_until_parked();
+
+        let card = vcx
+            .debug_bounds("sidebar-group-card-0")
+            .expect("a folded group is still a card");
+        assert!(
+            card.size.height < px(ROW_HEIGHT + HEADER_HEIGHT),
+            "only the header is inside it, got {:?}",
+            card.size.height
+        );
+    }
+
+    #[gpui::test]
+    fn switching_to_cards_takes_effect_without_restart(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        three_headed_sections(&app, &mut vcx);
+        assert!(vcx.debug_bounds("sidebar-group-card-0").is_none());
+
+        set_style(&app, &mut vcx, SidebarGroupStyle::Cards);
+        assert!(vcx.debug_bounds("sidebar-group-card-0").is_some());
+
+        set_style(&app, &mut vcx, SidebarGroupStyle::Plain);
+        assert!(vcx.debug_bounds("sidebar-group-card-0").is_none());
+    }
+
+    /// The same reorder as `a_pinned_drag_reorders_the_groups_not_the_tabs`,
+    /// with the groups drawn as cards: the card changes how a group looks,
+    /// never where a drag puts it.
+    #[gpui::test]
+    fn a_pinned_drag_reorders_the_groups_in_cards_style_too(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        set_style(&app, &mut vcx, SidebarGroupStyle::Cards);
+
+        let (a, b, c) = app.update(&mut vcx, |app, cx| {
+            let (a, b, c) = (
+                label(app, "a", cx),
+                label(app, "b", cx),
+                label(app, "c", cx),
+            );
+            app.set_tab_group(0, Some(a), cx);
+            app.set_tab_group(1, Some(c), cx);
+            cx.notify();
+            (a, b, c)
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sidebar-group-card-0").is_some());
+
+        app.update(&mut vcx, |app, cx| {
+            let tabs: Vec<_> = app.tabs.iter().map(|t| t.tree_id.get()).collect();
+            app.apply_pinned_order(&[2, 0, 1], cx);
+            assert_eq!(
+                app.pinned_group_names()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+                vec![c, a, b]
+            );
+            assert_eq!(
+                app.tabs.iter().map(|t| t.tree_id.get()).collect::<Vec<_>>(),
+                tabs,
+                "the tabs stayed where they were"
+            );
+            // An order that is not a permutation of the list changes nothing.
+            app.apply_pinned_order(&[0, 1], cx);
+            assert_eq!(app.sidebar_groups.pinned.len(), 3);
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inner_width_takes_the_card_out_of_the_budget() {
+        assert_eq!(
+            row_metrics::text_budget(row_metrics::inner_width(260., true)),
+            row_metrics::text_budget(260.) - 10.
+        );
+        assert_eq!(row_metrics::inner_width(260., false), 260.);
+    }
 
     #[test]
     fn reveal_shift_moves_only_rows_out_of_view() {

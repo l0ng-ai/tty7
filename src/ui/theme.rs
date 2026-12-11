@@ -522,7 +522,6 @@ pub(crate) fn rail_surface_color(cx: &App) -> Hsla {
 /// 3 % tint, so the card steps from the rail toward the window and never
 /// toward the foreground. It follows the same translucency rule as
 /// [`rail_surface_color`].
-#[allow(dead_code)] // used by the sidebar group cards (next commit)
 pub(crate) fn rail_card_fill(cx: &App) -> Hsla {
     let base: Hsla = rgb(cx.global::<presets::Surfaces>().sidebar.base).into();
     translucent_surface(base, cx)
@@ -530,7 +529,6 @@ pub(crate) fn rail_card_fill(cx: &App) -> Hsla {
 
 /// The outline of a sidebar group card. `border` is the token whose doc
 /// already names "card".
-#[allow(dead_code)] // used by the sidebar group cards (next commit)
 pub(crate) fn rail_card_border(cx: &App) -> Hsla {
     cx.theme().border
 }
