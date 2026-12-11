@@ -192,6 +192,8 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
         && body.get("session_id").is_none()
         && let Some(id) = payload
             .get("conversationId")
+            .or_else(|| payload.get("conversation_id"))
+            .or_else(|| payload.get("session_id"))
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty())
     {
@@ -2209,9 +2211,9 @@ const ANTIGRAVITY_HOOK_SET: &str = "tty7";
 
 /// Antigravity CLI's lifecycle events, mapped onto tty7's.
 ///
-/// It has no session-start or session-end event. `PreInvocation` fires before
-/// every model call of a turn, so `effective_event` keeps only the first one
-/// as the turn start; `Stop` fires when the execution loop ends. The
+/// `SessionStart` captures the conversation id on startup. `PreInvocation` fires
+/// before every model call of a turn, so `effective_event` keeps only the first
+/// one as the turn start; `Stop` fires when the execution loop ends. The
 /// `PreToolUse` gate is left alone: it must answer with a `decision`, and an
 /// empty reply from a status hook has no business deciding anything.
 fn antigravity_hook_set(target: &HookTarget) -> serde_json::Value {
@@ -2223,6 +2225,7 @@ fn antigravity_hook_set(target: &HookTarget) -> serde_json::Value {
         })
     };
     serde_json::json!({
+        "SessionStart": [handler("session-start")],
         "PreInvocation": [handler("prompt-submit")],
         "PostToolUse": [{ "matcher": "*", "hooks": [handler("tool-complete")] }],
         "Stop": [handler("stop")],
@@ -4392,6 +4395,12 @@ mod tests {
             "the user's set survives"
         );
         let set = &root[ANTIGRAVITY_HOOK_SET];
+        assert!(
+            set["SessionStart"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("agent-hook antigravity session-start")
+        );
         assert!(
             set["PreInvocation"][0]["command"]
                 .as_str()
