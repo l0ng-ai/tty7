@@ -39,6 +39,11 @@ Under **Settings → Keyboard & Mouse → Mouse**:
   of yours, hold <kbd>⇧</kbd> while you drag.
 </Tip>
 
+If moving the pointer inserts coordinates such as `35;5;7M` into the Claude Code
+prompt, restart that session with `CLAUDE_CODE_DISABLE_MOUSE=1 claude` in a
+POSIX shell. This disables mouse input for that run, including wheel scrolling.
+Use Page Up and Page Down to scroll. [Claude Code issue #103614](https://github.com/anthropics/claude-code/issues/103614)
+
 ## Font size
 
 | | |
