@@ -1402,6 +1402,10 @@ impl Tty7App {
             TabBarPosition::Left => 1,
         };
         let sidebar_auto_grouping = cfg.sidebar_auto_grouping;
+        let group_style_idx = match cfg.sidebar_group_style {
+            SidebarGroupStyle::Plain => 0,
+            SidebarGroupStyle::Cards => 1,
+        };
         let confirm_idx = match cfg.confirm_close {
             ConfirmClose::Never => 0,
             ConfirmClose::WhenBusy => 1,
@@ -1463,6 +1467,25 @@ impl Tty7App {
             cx,
             |this, on, _, cx| this.set_sidebar_auto_grouping(on, cx),
         );
+        let group_style = self.settings_choice(
+            "wt-sidebar-group-style",
+            &[
+                t(L10nKey::SettingsSidebarGroupStylePlain),
+                t(L10nKey::SettingsSidebarGroupStyleCards),
+            ],
+            group_style_idx,
+            cx,
+            |this, ix, _w, cx| {
+                this.set_sidebar_group_style(
+                    if ix == 0 {
+                        SidebarGroupStyle::Plain
+                    } else {
+                        SidebarGroupStyle::Cards
+                    },
+                    cx,
+                );
+            },
+        );
         self.settings_group(
             Some(t(L10nKey::SettingsTabs)),
             None,
@@ -1483,6 +1506,12 @@ impl Tty7App {
                     t(L10nKey::SettingsSidebarGrouping),
                     t(L10nKey::SettingsSidebarGroupingDesc),
                     grouping,
+                    cx,
+                ),
+                self.settings_row(
+                    t(L10nKey::SettingsSidebarGroupStyle),
+                    t(L10nKey::SettingsSidebarGroupStyleDesc),
+                    group_style,
                     cx,
                 ),
                 self.settings_row(

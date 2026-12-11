@@ -2288,6 +2288,47 @@ mod tests {
     }
 
     #[test]
+    fn a_group_card_on_the_rail_keeps_every_rail_ink_and_fill_readable() {
+        for t in builtins() {
+            let m = t.neutrals();
+            let rail = t.surfaces().rail;
+            let card = m.sidebar;
+            // The fill step is deliberately small (a 3% rail tint), so this
+            // only proves it exists: the `border` outline, held to
+            // BORDER_FLOOR on both surfaces just below, marks the card's edge.
+            assert_ne!(
+                card, m.rail,
+                "{}: the card is a visible step off the rail",
+                t.id
+            );
+            assert!(
+                contrast(m.border, card) >= BORDER_FLOOR - 0.01,
+                "{}: card outline on card",
+                t.id
+            );
+            assert!(
+                contrast(m.border, m.rail) >= BORDER_FLOOR - 0.01,
+                "{}: card outline on rail",
+                t.id
+            );
+            for (what, ink) in [("title", m.rail_fg), ("caption", m.muted_foreground)] {
+                assert!(
+                    contrast(ink, card) >= contrast(ink, m.rail) - 0.01,
+                    "{}: {what} loses contrast on the card",
+                    t.id
+                );
+            }
+            for (what, fill) in [("selected", rail.selected), ("hover", rail.hover)] {
+                assert!(
+                    contrast(fill, card) >= contrast(fill, m.rail) - 0.01,
+                    "{}: {what} row fill loses its step on the card",
+                    t.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_rail_is_tinted_and_the_right_panel_is_not() {
         for t in builtins() {
             let m = t.neutrals();
