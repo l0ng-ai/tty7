@@ -658,6 +658,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSidebarGroupingDesc => {
             "未固定的标签页按 git 仓库分组，SSH 标签页按主机分组。"
         }
+        L10nKey::SettingsSidebarGroupStyle => "分组样式",
+        L10nKey::SettingsSidebarGroupStyleDesc => {
+            "将侧栏的每个分组绘制为卡片，便于看清一个分组在哪里结束、下一个从哪里开始。"
+        }
+        L10nKey::SettingsSidebarGroupStylePlain => "朴素",
+        L10nKey::SettingsSidebarGroupStyleCards => "卡片",
         L10nKey::DocumentDock => "停靠在终端旁",
         L10nKey::DocumentFill => "铺满窗口",
         L10nKey::SettingsNotifications => "通知",
@@ -1018,6 +1024,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
             "自动分组 标签页 分组 仓库 git ssh 主机 固定 未分组 侧栏 sidebar auto grouping tabs repo repository pinned pin host ungrouped"
+        }
+        L10nKey::SettingsSearchSidebarGroupStyleKeywords => {
+            "分组样式 卡片 边框 侧栏 group style cards boxes border sidebar groups"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "智能选择 双击 选择 单词 URL 路径 邮箱 括号 smart selection double click"

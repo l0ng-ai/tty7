@@ -753,6 +753,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsSidebarGroupingDesc => {
             "Group unpinned tabs by git repository, SSH tabs by host."
         }
+        L10nKey::SettingsSidebarGroupStyle => "Group style",
+        L10nKey::SettingsSidebarGroupStyleDesc => {
+            "Draw each sidebar group as a card, so where one ends and the next begins is easy to see."
+        }
+        L10nKey::SettingsSidebarGroupStylePlain => "Plain",
+        L10nKey::SettingsSidebarGroupStyleCards => "Cards",
         L10nKey::DocumentDock => "Dock beside terminal",
         L10nKey::DocumentFill => "Fill window",
         L10nKey::SettingsNotifications => "Notifications",
@@ -1091,6 +1097,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
             "tabs group grouping auto repo repository git ssh host pinned pin ungrouped header sidebar flat folder"
+        }
+        L10nKey::SettingsSearchSidebarGroupStyleKeywords => {
+            "group style cards boxes border sidebar groups"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "double click word url path select semantic bracket email"
