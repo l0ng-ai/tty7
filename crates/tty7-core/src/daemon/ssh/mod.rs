@@ -715,7 +715,8 @@ impl SshManager {
                 matches!(&spec.proxy, crate::daemon::protocol::SshProxy::Command(_));
             let jump = match &spec.jump {
                 Some(jump_spec) if !has_proxy_command => {
-                    Some(self.open_connection(jump_spec, broker).await?.0)
+                    let hop = connect::jump_hop(jump_spec);
+                    Some(self.open_connection(&hop, broker).await?.0)
                 }
                 _ => None,
             };

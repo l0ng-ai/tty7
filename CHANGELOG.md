@@ -222,6 +222,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **SSH links are compressed unless a host says otherwise** — A host whose
+  profile leaves compression blank now asks for `zlib@openssh.com` ahead of
+  `none` (OpenSSH's own default is off). Reconnecting to a machine replays
+  every pane's history, which is mostly spinner and status-line redraws and
+  compresses about twentyfold, so on a slow or relayed path the panes come
+  back in seconds rather than minutes. A server without zlib still connects;
+  a host can opt out with `Compression no` in ssh config or `none` in its
+  profile, and jump hosts, which only carry the next hop's encrypted stream,
+  are left uncompressed.
+
 - **A folder group's pin is a marker, not a button** — The pin on a pinned
   folder group's header used to unpin the group on a single click, with no
   undo, scattering its tabs back into auto groups. It now only marks the group
