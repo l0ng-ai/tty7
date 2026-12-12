@@ -8,7 +8,9 @@ pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// A frame is a little-endian `u32` length, a one-byte kind, then the payload.
 const HEADER: usize = 5;
 
-pub const PROTOCOL_VERSION: u32 = 6;
+/// Version 7 changes the binary image header and its flags. Version 6 peers
+/// cannot decode it safely, so they must reconnect through the mismatch path.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 pub const FEATURE_PANE_OWNER: &str = "pane-owner";
 
@@ -1006,11 +1008,32 @@ pub enum DaemonMsg {
     /// pixel payload stays *compressed* on the wire — the client inflates — so a
     /// remote pane's frames don't balloon across the SSH tunnel.
     Image(Vec<u8>),
+    /// Begin a final graphics snapshot, clearing both screens and pending decodes.
+    GraphicsReset,
+    /// A placement at a row relative to the selected screen's replayed top.
+    /// `image` selects an Image frame; otherwise `frame` is a Placement frame.
+    GraphicsAnchor {
+        alt: bool,
+        row: i64,
+        col: u32,
+        image: bool,
+        frame: Vec<u8>,
+    },
+    /// End the final graphics snapshot; subsequent operations are live.
+    GraphicsEnd,
     /// A kitty graphics delete (`a=d`) lifted out of the PTY stream daemon-side.
     /// Payload is a compact selector frame
     /// ([`crate::core::kitty_graphics::ImageDelete::encode`]) telling the client
     /// which stored image(s)/placement(s) to drop.
     DeleteImage(Vec<u8>),
+    /// A kitty graphics placement (`a=p`) lifted out of the PTY stream: where to
+    /// draw an image the client already holds. Payload is a compact geometry
+    /// frame ([`crate::core::kitty_graphics::Placement::encode_frame`]); the
+    /// client anchors it at the cursor cell it arrives on, exactly like a
+    /// transmission, but resolves the id against its own store instead of
+    /// decoding pixels. This is what makes an upload-once, place-many sender
+    /// (pi's fullscreen mode above all) cheap on the wire.
+    PlaceImage(Vec<u8>),
     /// A completed OSC 5522 clipboard write. The daemon strips the control
     /// sequence from replay; the GUI decides whether it may touch the clipboard.
     ClipboardWrite(Vec<u8>),
@@ -1126,6 +1149,14 @@ mod kind {
     pub const DELETE_IMAGE: u8 = 61;
     pub const CLIPBOARD_WRITE: u8 = 62;
     pub const LEASE_HOLDER: u8 = 63;
+    /// `PlaceImage` — a kitty graphics `a=p` placement of an image transmitted
+    /// earlier (geometry only; the pixels already sit in the client's store).
+    /// Compact binary frame, like `IMAGE`, and tiny by design: a sender that
+    /// uploads once and re-places on every repaint pays this much per repaint.
+    pub const PLACE_IMAGE: u8 = 64;
+    pub const GRAPHICS_RESET: u8 = 65;
+    pub const GRAPHICS_ANCHOR: u8 = 66;
+    pub const GRAPHICS_END: u8 = 67;
 }
 
 pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -1548,7 +1579,31 @@ impl DaemonMsg {
             DaemonMsg::Snapshot(bytes) => write_frame(w, kind::SNAPSHOT, bytes),
             DaemonMsg::Output(bytes) => write_frame(w, kind::OUTPUT, bytes),
             DaemonMsg::Image(frame) => write_frame(w, kind::IMAGE, frame),
+            DaemonMsg::GraphicsReset => write_frame(w, kind::GRAPHICS_RESET, &[]),
+            DaemonMsg::GraphicsEnd => write_frame(w, kind::GRAPHICS_END, &[]),
+            DaemonMsg::GraphicsAnchor {
+                alt,
+                row,
+                col,
+                image,
+                frame,
+            } => {
+                if frame.len() > MAX_FRAME.saturating_sub(14) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "graphics anchor exceeds MAX_FRAME",
+                    ));
+                }
+                let mut payload = Vec::with_capacity(14 + frame.len());
+                payload.push(u8::from(*alt));
+                payload.extend_from_slice(&row.to_le_bytes());
+                payload.extend_from_slice(&col.to_le_bytes());
+                payload.push(u8::from(*image));
+                payload.extend_from_slice(frame);
+                write_frame(w, kind::GRAPHICS_ANCHOR, &payload)
+            }
             DaemonMsg::DeleteImage(sel) => write_frame(w, kind::DELETE_IMAGE, sel),
+            DaemonMsg::PlaceImage(frame) => write_frame(w, kind::PLACE_IMAGE, frame),
             DaemonMsg::ClipboardWrite(frame) => write_frame(w, kind::CLIPBOARD_WRITE, frame),
             DaemonMsg::Lease(by) => write_frame(w, kind::LEASE_HOLDER, &to_json(by)?),
             DaemonMsg::Cwd(path) => write_frame(w, kind::CWD, &to_json(path)?),
@@ -1606,7 +1661,36 @@ impl DaemonMsg {
             kind::SNAPSHOT => DaemonMsg::Snapshot(payload),
             kind::OUTPUT => DaemonMsg::Output(payload),
             kind::IMAGE => DaemonMsg::Image(payload),
+            kind::GRAPHICS_RESET | kind::GRAPHICS_END => {
+                if !payload.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid graphics boundary",
+                    ));
+                }
+                if k == kind::GRAPHICS_RESET {
+                    DaemonMsg::GraphicsReset
+                } else {
+                    DaemonMsg::GraphicsEnd
+                }
+            }
+            kind::GRAPHICS_ANCHOR => {
+                if payload.len() < 14 || payload[0] > 1 || payload[13] > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid graphics anchor",
+                    ));
+                }
+                DaemonMsg::GraphicsAnchor {
+                    alt: payload[0] != 0,
+                    row: i64::from_le_bytes(payload[1..9].try_into().unwrap()),
+                    col: u32::from_le_bytes(payload[9..13].try_into().unwrap()),
+                    image: payload[13] != 0,
+                    frame: payload[14..].to_vec(),
+                }
+            }
             kind::DELETE_IMAGE => DaemonMsg::DeleteImage(payload),
+            kind::PLACE_IMAGE => DaemonMsg::PlaceImage(payload),
             kind::CLIPBOARD_WRITE => DaemonMsg::ClipboardWrite(payload),
             kind::LEASE_HOLDER => DaemonMsg::Lease(from_json(&payload)?),
             kind::CWD => DaemonMsg::Cwd(from_json(&payload)?),
@@ -1667,6 +1751,28 @@ impl DaemonMsg {
 mod tests {
     use super::*;
 
+    #[test]
+    fn graphics_snapshot_frames_are_length_checked() {
+        assert_eq!(PROTOCOL_VERSION, 7);
+        for kind in [kind::GRAPHICS_RESET, kind::GRAPHICS_END] {
+            assert!(DaemonMsg::from_frame(kind, vec![1]).is_err());
+        }
+        for len in 0..14 {
+            assert!(DaemonMsg::from_frame(kind::GRAPHICS_ANCHOR, vec![0; len]).is_err());
+        }
+        let mut bad = vec![0; 14];
+        bad[13] = 2;
+        assert!(DaemonMsg::from_frame(kind::GRAPHICS_ANCHOR, bad).is_err());
+        let msg = DaemonMsg::GraphicsAnchor {
+            alt: false,
+            row: -1,
+            col: 0,
+            image: true,
+            frame: vec![0; MAX_FRAME - 13],
+        };
+        assert!(msg.encode(&mut Vec::new()).is_err());
+    }
+
     const SIZE: WinSize = WinSize {
         cols: 80,
         rows: 24,
@@ -1701,6 +1807,18 @@ mod tests {
             DaemonMsg::Spawned { pane_id: 9 },
             DaemonMsg::Snapshot(vec![0x1b, b'[', b'2', b'J']),
             DaemonMsg::Output(b"hello\r\n".to_vec()),
+            DaemonMsg::Image(vec![0xaa, 0xbb]),
+            DaemonMsg::GraphicsReset,
+            DaemonMsg::GraphicsAnchor {
+                alt: true,
+                row: -42,
+                col: 7,
+                image: false,
+                frame: vec![1, 2],
+            },
+            DaemonMsg::GraphicsEnd,
+            DaemonMsg::PlaceImage(vec![7, 0, 0, 0]),
+            DaemonMsg::DeleteImage(vec![b'A', 0, 0, 0, 0, 0, 0, 0, 0]),
             DaemonMsg::ClipboardWrite(vec![1, 2, 3, 4]),
             DaemonMsg::Prompt {
                 active: true,
@@ -2868,7 +2986,7 @@ mod tests {
     #[test]
     fn the_local_daemon_does_not_claim_the_control_dialect() {
         let v = DaemonVersion::current();
-        assert_eq!(v.protocol, 6);
+        assert_eq!(v.protocol, 7);
         assert!(
             !v.has_feature(crate::daemon::control::feature::CONTROL),
             "the session daemon must not advertise a dialect it cannot serve"

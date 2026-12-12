@@ -197,6 +197,13 @@ pub enum Query {
     DeviceAttributes,
     /// `CSI ? 996 n`: is the colour scheme dark or light?
     ColorScheme,
+    /// `CSI 16 t`: the cell size in pixels. Only the daemon can answer this —
+    /// the client's emulator has no handler for it (vte dispatches `CSI 14 t`
+    /// and `CSI 18 t` and leaves 16 alone), and the pixel metrics the answer
+    /// comes from are the ones the pane reports to its pty as `ws_xpixel` /
+    /// `ws_ypixel`. A sender that asks and gets nothing falls back to its own
+    /// guess at the cell size, which resizes every image it draws.
+    CellSize,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +387,17 @@ impl TerminalModes {
                     b'n' => {
                         if marker == b'?' && self.params == b"996" {
                             self.queries.push(Query::ColorScheme);
+                        }
+                        self.state = State::Text;
+                    }
+                    b't' => {
+                        // `CSI 16 t` — report the cell size in pixels. The
+                        // neighbouring `14`/`18` (text area in pixels / in
+                        // characters) are the client's to answer, one event and
+                        // one `PtyWrite` in the emulator; 16 has no handler
+                        // there at all.
+                        if marker == 0 && self.params == b"16" {
+                            self.queries.push(Query::CellSize);
                         }
                         self.state = State::Text;
                     }
@@ -786,6 +804,21 @@ mod tests {
         assert!(modes.take_queries().is_empty());
         modes.feed(b"\x1b[?2031l");
         assert!(!modes.is_on(COLOR_SCHEME_UPDATES));
+    }
+
+    #[test]
+    fn spots_the_cell_size_query() {
+        let mut modes = TerminalModes::new();
+        // pi asks this (`\x1b[16t`) to size every image it draws.
+        modes.feed(b"\x1b[16");
+        assert!(modes.take_queries().is_empty(), "not answered mid-sequence");
+        modes.feed(b"t\x1b[16t\x1b[15t\x1b[18t\x1b[?16t");
+        assert_eq!(
+            modes.take_queries(),
+            [Query::CellSize; 2],
+            "a split query counts; 15, 18 and the private 16 are other reports"
+        );
+        assert!(modes.take_queries().is_empty());
     }
 
     #[test]

@@ -11607,6 +11607,7 @@ dependencies = [
 name = "tty7-core"
 version = "26.10.0"
 dependencies = [
+ "alacritty_terminal",
  "anyhow",
  "base64 0.22.1",
  "core-foundation 0.10.0",

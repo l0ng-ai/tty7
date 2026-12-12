@@ -485,6 +485,17 @@ fn pane_environment(
         // `> file` and `| less` too. `FORCE_HYPERLINK=0` in the `env` config
         // or the shell's rc turns it back off.
         ("FORCE_HYPERLINK".to_string(), "1".to_string()),
+        // The other half of that problem: a CLI that picks its *rendering*
+        // features from a fixed TERM_PROGRAM allowlist instead of probing the
+        // terminal. Pi does exactly that — unknown terminal, no images and no
+        // OSC 8 — and ships documented overrides for the case
+        // (`docs/environment-variables.md`). tty7 renders OSC 8 and speaks the
+        // kitty graphics protocol, so the two answers are true here; naming
+        // them keeps `TERM_PROGRAM` tty7's own honest name rather than
+        // impersonating kitty to get past a string check. A user override in
+        // `env` still wins, below.
+        ("PI_HYPERLINKS".to_string(), "1".to_string()),
+        ("PI_IMAGE_PROTOCOL".to_string(), "kitty".to_string()),
         (TTY7_PANE_ENV.to_string(), pane.to_string()),
     ];
     #[cfg(windows)]
@@ -658,6 +669,7 @@ const REMOTE_CONTEXT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct OutputGate {
     queued: AtomicI64,
+    drained_bytes: AtomicI64,
     park: Mutex<()>,
     drained: Condvar,
 }
@@ -669,6 +681,7 @@ impl OutputGate {
     pub(crate) fn new() -> Self {
         Self {
             queued: AtomicI64::new(0),
+            drained_bytes: AtomicI64::new(0),
             park: Mutex::new(()),
             drained: Condvar::new(),
         }
@@ -679,7 +692,10 @@ impl OutputGate {
     }
 
     pub fn sub(&self, n: usize) {
-        let prev = self.queued.fetch_sub(n as i64, Ordering::Relaxed);
+        let prev = self.queued.fetch_sub(n as i64, Ordering::SeqCst);
+        // Publish the credit before reducing the replay allowance. A budget
+        // check that observes the latter must also observe the former.
+        self.drained_bytes.fetch_add(n as i64, Ordering::SeqCst);
         if prev >= Self::HIGH_WATER && prev - (n as i64) < Self::HIGH_WATER {
             let _park = self.park.lock().unwrap();
             self.drained.notify_all();
@@ -688,6 +704,7 @@ impl OutputGate {
 
     fn reset(&self) {
         self.queued.store(0, Ordering::Relaxed);
+        self.drained_bytes.store(0, Ordering::Relaxed);
         let _park = self.park.lock().unwrap();
         self.drained.notify_all();
     }
@@ -713,11 +730,9 @@ impl OutputGate {
     }
 }
 
-/// What an observer may have queued and not yet written: the replay it is
-/// charged for on subscribing, which can be a whole ring, and as much again
-/// of live output. Were it only a ring, a full one would leave no room while
-/// its replay is still going out, and the first byte the pane printed in that
-/// time would drop the observer.
+/// Live bytes an observer may queue in addition to its undrained replay.
+/// A replay can include images larger than the text ring, so its remaining
+/// bytes are accounted separately in the observer's budget check.
 pub(crate) const OBSERVER_BUDGET: i64 = 2 * RING_CAP as i64;
 
 /// What an observer dropped at its budget is told, last on its stream.
@@ -732,7 +747,8 @@ pub(crate) fn gated_len(msg: &DaemonMsg) -> usize {
     match msg {
         DaemonMsg::Output(b) | DaemonMsg::Snapshot(b) => b.len(),
         // Lifted from the same PTY read as the output around them.
-        DaemonMsg::Image(b) | DaemonMsg::ClipboardWrite(b) => b.len(),
+        DaemonMsg::Image(b) | DaemonMsg::PlaceImage(b) | DaemonMsg::ClipboardWrite(b) => b.len(),
+        DaemonMsg::GraphicsAnchor { frame, .. } => frame.len(),
         _ => 0,
     }
 }
@@ -750,6 +766,7 @@ struct Observer {
     id: u64,
     tx: Sender<DaemonMsg>,
     gate: Arc<OutputGate>,
+    replay_bytes: i64,
 }
 
 /// An observer showing the pane at its own size — a phone, typically, while
@@ -931,7 +948,8 @@ fn notify(st: &mut PaneState, msg: DaemonMsg) {
 /// client opens the pane again for a fresh replay instead of watching a
 /// screen that will never move again.
 fn send_to_observer(obs: &Observer, msg: &DaemonMsg, len: usize) -> bool {
-    if obs.gate.queued_bytes() + len as i64 > OBSERVER_BUDGET {
+    let replay_left = (obs.replay_bytes - obs.gate.drained_bytes.load(Ordering::SeqCst)).max(0);
+    if obs.gate.queued_bytes() + len as i64 > OBSERVER_BUDGET + replay_left {
         let _ = obs.tx.send(DaemonMsg::Error(OBSERVER_BEHIND.to_string()));
         return false;
     }
@@ -1099,6 +1117,13 @@ fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>, 
             GraphicsFrame::Image(frame) => {
                 let len = frame.len();
                 fan_out_one(st, DaemonMsg::Image(frame), len, gate);
+            }
+            // A placement is geometry only — the client already holds the pixels
+            // — so it rides the stream like a delete rather than a frame: same
+            // ordering guarantee, no pixel charge against the gate.
+            GraphicsFrame::Place(frame) => {
+                let len = frame.len();
+                fan_out_one(st, DaemonMsg::PlaceImage(frame), len, gate);
             }
             // Ungated, and `notify` already holds observers to their budget.
             GraphicsFrame::Delete(sel) => notify(st, DaemonMsg::DeleteImage(sel)),
@@ -1308,6 +1333,7 @@ enum GraphicsFrame {
     Output(Vec<u8>),
     Image(Vec<u8>),
     Delete(Vec<u8>),
+    Place(Vec<u8>),
     ClipboardWrite(Vec<u8>),
 }
 
@@ -1363,6 +1389,9 @@ fn process_graphics_output(
                     Segment::Delete(delete) => {
                         frames.push(GraphicsFrame::Delete(delete.encode()));
                     }
+                    Segment::Place(placement) => {
+                        frames.push(GraphicsFrame::Place(placement.encode_frame()));
+                    }
                 }
             }
         }
@@ -1372,7 +1401,7 @@ fn process_graphics_output(
 /// Strip OSC 5522 clipboard writes and Kitty graphics out of one PTY read
 /// before anything else sees it. On the common path the original slice is
 /// borrowed unchanged; protocol payloads are decoded into out-of-band frames
-/// and never enter the replay ring.
+/// and do not enter the text replay ring; graphics frames are retained separately.
 ///
 /// `frames` receives the ordered list of out-of-band frames to forward *in
 /// stream position*: a kitty image anchors to the cursor cell as it stood when
@@ -2311,9 +2340,9 @@ impl DaemonPane {
                 let mut clipboard = ClipboardSniffer::default();
                 // Kitty graphics interception (issue #213): lifts image
                 // sequences out of the stream *before* the ring/subscriber see
-                // them, so the base64 pixels never enter replay and the client's
-                // VT parser never chews through them. Zero-copy on the common
-                // no-graphics chunk — see [`GraphicsSniffer::sniff`].
+                // them. Binary graphics frames are retained separately for replay,
+                // so the client's VT parser never chews through base64 pixels.
+                // The common no-graphics chunk stays zero-copy in the sniffer.
                 //
                 // File/shm transfer (`t=s`/`t=f`/`t=t`) is honored only while the
                 // pane is *local*: the object/path names resolve on this host, and
@@ -2458,9 +2487,9 @@ impl DaemonPane {
                                 signals.shell.iter().any(|s| s.mark_at_prompt);
                             let mut st = state.lock().unwrap();
                             let facts_before = may_change_facts.then(|| observed_facts(&st));
-                            record_output(&mut st, bytes);
+                            record_ordered_output(&mut st, bytes, &frames);
                             fan_out_output(&mut st, bytes, frames, &gate);
-                            let owed = detached_queries(&mut st);
+                            let (owed, size) = owed_queries(&mut st);
                             apply_signals(&mut st, signals);
                             if let Some(remote) = remote {
                                 apply_remote_context(&mut st, remote);
@@ -2482,7 +2511,7 @@ impl DaemonPane {
                             let alive = st.alive;
                             let facts_after = may_change_facts.then(|| observed_facts(&st));
                             drop(st);
-                            answer_queries(&writer, &owed);
+                            answer_queries(&writer, &owed, size);
                             if !shutting_down.load(Ordering::SeqCst)
                                 && let (Some(before), Some(after)) = (facts_before, facts_after)
                                 && facts_changed(&before, &after)
@@ -3067,6 +3096,8 @@ fn pty_size(size: WinSize) -> PtySize {
 }
 
 struct ReplayRing {
+    graphics: crate::daemon::graphics_replay::GraphicsReplay,
+    text_end: u64,
     segments: VecDeque<RingSegment>,
     len: usize,
     /// Bytes ever appended, never reset — the mark the scrollback writer uses to
@@ -3145,12 +3176,6 @@ impl HeadCut {
         };
     }
 
-    fn fold(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.step(b);
-        }
-    }
-
     /// Whether a replay could start at `next`: outside every sequence, and not
     /// on a UTF-8 continuation byte, which never begins a character.
     fn at_boundary(self, next: u8) -> bool {
@@ -3160,7 +3185,11 @@ impl HeadCut {
 
 impl ReplayRing {
     fn new(size: WinSize) -> Self {
+        let mut graphics = crate::daemon::graphics_replay::GraphicsReplay::new();
+        graphics.resize(size);
         Self {
+            graphics,
+            text_end: 0,
             segments: VecDeque::from([RingSegment::empty(size)]),
             len: 0,
             appended: 0,
@@ -3185,6 +3214,9 @@ impl ReplayRing {
         }
         ring.segments.clear();
         for seg in segments {
+            ring.graphics.resize(seg.size);
+            ring.graphics.append_text(&seg.bytes);
+            ring.text_end += seg.bytes.len() as u64;
             ring.len += seg.bytes.len();
             ring.segments.push_back(RingSegment {
                 size: seg.size,
@@ -3209,6 +3241,14 @@ impl ReplayRing {
         let mut ring = Self::seeded(segments, size);
         if let Some(bytes) = head {
             ring.head_modes.feed(bytes);
+            ring.graphics =
+                crate::daemon::graphics_replay::GraphicsReplay::with_head_prelude(bytes);
+            for segment in &ring.segments {
+                ring.graphics.resize(segment.size);
+                let (a, b) = segment.bytes.as_slices();
+                ring.graphics.append_text(a);
+                ring.graphics.append_text(b);
+            }
         }
         let modes = ring.modes_from(ring.head_modes.clone());
         (ring, modes)
@@ -3244,6 +3284,7 @@ impl ReplayRing {
     }
 
     fn resize(&mut self, size: WinSize) {
+        self.graphics.resize(size);
         let tail = self.tail();
         if tail.size == size {
             return;
@@ -3263,28 +3304,17 @@ impl ReplayRing {
     }
 
     fn append(&mut self, bytes: &[u8]) {
-        self.appended = self.appended.saturating_add(bytes.len() as u64);
         if bytes.len() >= RING_CAP {
-            let size = self.tail().size;
-            // Everything held goes, and so does the front of `bytes`; both
-            // still pass through `head` so it knows where the kept part begins.
-            for seg in self.segments.drain(..) {
-                let (a, b) = seg.bytes.as_slices();
-                self.head.fold(a);
-                self.head.fold(b);
-                self.head_modes.feed(a);
-                self.head_modes.feed(b);
+            // Process large writes in bounded pieces so graphics at the old
+            // head are folded before the corresponding text is discarded.
+            for chunk in bytes.chunks(RING_CAP / 2) {
+                self.append(chunk);
             }
-            let kept = bytes.len() - RING_CAP;
-            self.head.fold(&bytes[..kept]);
-            self.head_modes.feed(&bytes[..kept]);
-            let mut tail = RingSegment::empty(size);
-            tail.bytes.extend(&bytes[kept..]);
-            self.segments.push_back(tail);
-            self.len = RING_CAP;
-            self.evict(0);
             return;
         }
+        self.graphics.append_text(bytes);
+        self.text_end += bytes.len() as u64;
+        self.appended = self.appended.saturating_add(bytes.len() as u64);
         self.tail().bytes.extend(bytes);
         self.len += bytes.len();
         let overflow = self.len.saturating_sub(RING_CAP);
@@ -3319,6 +3349,14 @@ impl ReplayRing {
             }
             let (a, b) = front.bytes.as_slices();
             let in_a = take.min(a.len());
+            let front_pos = self.text_end - self.len as u64;
+            let skip = self.graphics.head_position().saturating_sub(front_pos) as usize;
+            if skip < take {
+                let first = skip.min(in_a);
+                self.graphics.evict_text(&a[first..in_a]);
+                let second = skip.saturating_sub(in_a).min(take - in_a);
+                self.graphics.evict_text(&b[second..take - in_a]);
+            }
             self.head_modes.feed(&a[..in_a]);
             self.head_modes.feed(&b[..take - in_a]);
             // Long since asked; kept, they would pile up for the pane's life.
@@ -3332,10 +3370,84 @@ impl ReplayRing {
         }
     }
 
+    fn record_graphics(&mut self, msg: DaemonMsg) {
+        let size = self.size();
+        let mut pending = msg;
+        while let Err(msg) = self.graphics.event(pending, size) {
+            let target = self
+                .graphics
+                .oldest_event_position()
+                .expect("graphics frame fits replay budget");
+            let head = self.text_end - self.len as u64;
+            let mut skip = self.graphics.head_position().saturating_sub(head) as usize;
+            let mut remaining = (target - self.graphics.head_position()) as usize;
+            for segment in &self.segments {
+                let (a, b) = segment.bytes.as_slices();
+                for part in [a, b] {
+                    let n = skip.min(part.len());
+                    skip -= n;
+                    let take = remaining.min(part.len() - n);
+                    self.graphics.evict_text(&part[n..n + take]);
+                    remaining -= take;
+                }
+            }
+            assert_eq!(remaining, 0);
+            assert!(self.graphics.fold_oldest_at_boundary());
+            pending = *msg;
+        }
+    }
+
     fn replay(&self, send: &mut impl FnMut(DaemonMsg)) {
+        let checkpoint = self.graphics.head_position();
+        let mut events: Vec<_> = self
+            .graphics
+            .seeds()
+            .into_iter()
+            .map(|msg| (checkpoint, None, msg))
+            .collect();
+        events.extend(
+            self.graphics
+                .events()
+                .into_iter()
+                .map(|(pos, size, msg)| (pos, Some(size), msg)),
+        );
+        let mut events = events.into_iter().peekable();
+        let mut pos = self.text_end - self.len as u64;
         for seg in &self.segments {
             send(DaemonMsg::Size(seg.size));
-            send(DaemonMsg::Snapshot(seg.to_vec()));
+            let mut active_size = seg.size;
+            let bytes = seg.to_vec();
+            let end = pos + bytes.len() as u64;
+            let mut start = 0;
+            while events.peek().is_some_and(|event| event.0 <= end) {
+                let (at, size, msg) = events.next().unwrap();
+                let offset = at.saturating_sub(pos).min(bytes.len() as u64) as usize;
+                if offset > start {
+                    if active_size != seg.size {
+                        send(DaemonMsg::Size(seg.size));
+                        active_size = seg.size;
+                    }
+                    send(DaemonMsg::Snapshot(bytes[start..offset].to_vec()));
+                }
+                if let Some(size) = size
+                    && active_size != size
+                {
+                    send(DaemonMsg::Size(size));
+                    active_size = size;
+                }
+                send(msg);
+                start = offset;
+            }
+            if start < bytes.len() || bytes.is_empty() {
+                if active_size != seg.size {
+                    send(DaemonMsg::Size(seg.size));
+                }
+                send(DaemonMsg::Snapshot(bytes[start..].to_vec()));
+            }
+            pos = end;
+        }
+        for msg in self.graphics.snapshot() {
+            send(msg);
         }
     }
 
@@ -3378,6 +3490,26 @@ impl ReplayRing {
 /// themselves, and the modes they switched on. One function so the two can
 /// never drift apart — the modes are only worth anything if they were folded
 /// from exactly the bytes the ring was given.
+fn record_ordered_output(st: &mut PaneState, bytes: &[u8], frames: &[GraphicsFrame]) {
+    if frames.is_empty() {
+        record_output(st, bytes);
+        return;
+    }
+    for frame in frames {
+        match frame {
+            GraphicsFrame::Output(bytes) => record_output(st, bytes),
+            GraphicsFrame::Image(frame) => st.ring.record_graphics(DaemonMsg::Image(frame.clone())),
+            GraphicsFrame::Place(frame) => st
+                .ring
+                .record_graphics(DaemonMsg::PlaceImage(frame.clone())),
+            GraphicsFrame::Delete(frame) => st
+                .ring
+                .record_graphics(DaemonMsg::DeleteImage(frame.clone())),
+            GraphicsFrame::ClipboardWrite(_) => {}
+        }
+    }
+}
+
 fn record_output(st: &mut PaneState, bytes: &[u8]) {
     st.ring.append(bytes);
     st.modes.feed(bytes);
@@ -3389,38 +3521,60 @@ fn record_output(st: &mut PaneState, bytes: &[u8]) {
 /// skipping every later check, so the theme flips tty7 reports never reach it.
 ///
 /// Returns the queries the daemon owes an answer to. With a client attached
-/// the client answers, so none are owed. Read under the state lock; the
-/// answers are written by [`answer_queries`] after it is released, because a
-/// pty whose program is not reading its input blocks the write, and nothing
-/// else that needs this pane's state should wait on that.
-fn detached_queries(st: &mut PaneState) -> Vec<Query> {
+/// the client answers, so none are owed — except [`Query::CellSize`], which no
+/// client can answer: the emulator has no `CSI 16 t` handler, and the numbers
+/// come from the pty size the daemon itself maintains. It is answered whether
+/// or not anyone is attached, or every sender that asks (pi does, to size the
+/// images it draws) is left guessing at the cell size.
+///
+/// Read under the state lock; the answers are written by [`answer_queries`]
+/// after it is released, because a pty whose program is not reading its input
+/// blocks the write, and nothing else that needs this pane's state should wait
+/// on that.
+fn owed_queries(st: &mut PaneState) -> (Vec<Query>, WinSize) {
+    let attached = st.subscriber.is_some();
     let asked = st.modes.take_queries();
-    if st.subscriber.is_some() {
-        Vec::new()
-    } else {
-        asked
-    }
+    let owed = asked
+        .into_iter()
+        .filter(|query| match query {
+            Query::CellSize => true,
+            _ => !attached,
+        })
+        .collect();
+    (owed, st.ring.size())
 }
 
 /// What a client's emulator would have answered `query` with, `dark` being
-/// the theme the window last drew.
-fn detached_reply(query: Query, dark: bool) -> &'static [u8] {
+/// the theme the window last drew, `size` the pane's.
+fn detached_reply(query: Query, dark: bool, size: WinSize) -> Vec<u8> {
     match query {
         // alacritty_terminal's `identify_terminal`: a VT102.
-        Query::DeviceAttributes => b"\x1b[?6c",
-        Query::ColorScheme if dark => b"\x1b[?997;1n",
-        Query::ColorScheme => b"\x1b[?997;2n",
+        Query::DeviceAttributes => b"\x1b[?6c".to_vec(),
+        Query::ColorScheme if dark => b"\x1b[?997;1n".to_vec(),
+        Query::ColorScheme => b"\x1b[?997;2n".to_vec(),
+        // `CSI 6 ; height ; width t`, in device pixels — the same cell size the
+        // pty is given as `ws_xpixel`/`ws_ypixel`. A pane that has not been
+        // sized yet has no answer to give, and a `0;0` cell is worse than
+        // silence: a sender divides by it to work out how many cells an image
+        // spans.
+        Query::CellSize => format!("\x1b[6;{};{}t", size.cell_h, size.cell_w).into_bytes(),
     }
 }
 
-fn answer_queries(writer: &Mutex<Box<dyn Write + Send>>, owed: &[Query]) {
+fn answer_queries(writer: &Mutex<Box<dyn Write + Send>>, owed: &[Query], size: WinSize) {
     if owed.is_empty() {
         return;
     }
+    // An unsized pane (no client has reported metrics yet) gets no `CSI 16 t`
+    // answer at all — see `detached_reply`.
+    let sized = size.cell_w > 0 && size.cell_h > 0;
     let dark = owed.contains(&Query::ColorScheme) && crate::core::machine::appearance().dark;
     if let Ok(mut writer) = writer.lock() {
         for &query in owed {
-            let _ = writer.write_all(detached_reply(query, dark));
+            if query == Query::CellSize && !sized {
+                continue;
+            }
+            let _ = writer.write_all(&detached_reply(query, dark, size));
         }
         let _ = writer.flush();
     }
@@ -3649,17 +3803,16 @@ fn observe_subscriber(
     foreground_command: bool,
 ) -> u64 {
     st.observer_seq += 1;
-    // The replay just queued the whole ring into this channel. Charge it, or
-    // the first budget check would read zero while a full scrollback is already
-    // sitting there unread — an observer that never drains would be allowed a
-    // ring plus a full budget before anyone noticed. Its writer credits it back
-    // as it goes out; until it did, a full ring alone was the whole budget, and
-    // the first byte of live output dropped the observer for good.
-    gate.add(replay_state(st, &observer, foreground_command));
+    // Charge the replay as usual. The budget check allows its undrained
+    // portion in addition to the bounded live backlog; the writer credits
+    // replay bytes first because it writes this channel in order.
+    let replay_bytes = replay_state(st, &observer, foreground_command);
+    gate.add(replay_bytes);
     st.observers.push(Observer {
         id: st.observer_seq,
         tx: observer,
         gate,
+        replay_bytes: replay_bytes as i64,
     });
     st.observer_seq
 }
@@ -4585,6 +4738,362 @@ mod tests {
     use super::*;
     use crate::core::kitty_graphics::ImageDelete;
     use std::path::Path;
+
+    #[test]
+    fn observer_can_drain_large_image_replay_while_live_output_arrives() {
+        use crate::core::kitty_graphics::Image;
+        let mut st = test_state(true);
+        let frame = Image {
+            id: 7,
+            transmit_only: true,
+            data: vec![1; OBSERVER_BUDGET as usize + 1],
+            ..Image::default()
+        }
+        .encode_frame();
+        st.ring.record_graphics(DaemonMsg::Image(frame));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observer_gate = Arc::new(OutputGate::new());
+        observe_subscriber(&mut st, tx, observer_gate.clone(), false);
+        assert!(observer_gate.queued_bytes() > OBSERVER_BUDGET);
+        fan_out_one(
+            &mut st,
+            DaemonMsg::Output(b"live".to_vec()),
+            4,
+            &OutputGate::new(),
+        );
+        assert_eq!(st.observers.len(), 1);
+        let mut saw_live = false;
+        while let Ok(msg) = rx.try_recv() {
+            saw_live |= matches!(&msg, DaemonMsg::Output(bytes) if bytes == b"live");
+            observer_gate.sub(gated_len(&msg));
+        }
+        assert!(saw_live);
+        assert_eq!(observer_gate.queued_bytes(), 0);
+        fan_out_one(
+            &mut st,
+            DaemonMsg::Output(vec![0; OBSERVER_BUDGET as usize + 1]),
+            OBSERVER_BUDGET as usize + 1,
+            &OutputGate::new(),
+        );
+        assert!(
+            st.observers.is_empty(),
+            "live backlog still has a bounded budget"
+        );
+    }
+
+    #[test]
+    fn graphics_capacity_preserves_text_scrollback() {
+        use crate::core::kitty_graphics::{Image, Placement};
+        let mut st = test_state(true);
+        let image = Image {
+            id: 7,
+            width: 1,
+            height: 1,
+            data: vec![1, 2, 3, 4],
+            transmit_only: true,
+            ..Image::default()
+        };
+        let place = Placement {
+            id: 7,
+            placement: 1,
+            cols: 1,
+            rows: 1,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+        };
+        record_ordered_output(
+            &mut st,
+            b"before",
+            &[
+                GraphicsFrame::Output(b"before".to_vec()),
+                GraphicsFrame::Image(image.encode_frame()),
+            ],
+        );
+        for placement in 1..=1100 {
+            let placed = Placement { placement, ..place };
+            record_ordered_output(&mut st, b"", &[GraphicsFrame::Place(placed.encode_frame())]);
+        }
+        record_output(&mut st, b"after");
+        assert_eq!(st.ring.flatten(), b"beforeafter");
+        let mut messages = Vec::new();
+        st.ring.replay(&mut |msg| messages.push(msg));
+        let text: Vec<u8> = messages
+            .iter()
+            .filter_map(|m| match m {
+                DaemonMsg::Snapshot(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(text, b"beforeafter");
+        assert!(messages.iter().any(|m| matches!(m, DaemonMsg::Image(frame) if Image::decode_frame(frame).is_some_and(|img| img.id == 7 && img.transmit_only))));
+        let placements: Vec<_> = messages
+            .iter()
+            .filter_map(|m| match m {
+                DaemonMsg::PlaceImage(frame) => Placement::decode_frame(frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(placements.len(), 1024);
+        assert_eq!(placements.first().unwrap().placement, 77);
+        assert_eq!(placements.last().unwrap().placement, 1100);
+        // Text eviction may later cross the independently advanced checkpoint.
+        record_output(&mut st, &vec![b'x'; RING_CAP]);
+        assert_eq!(st.ring.len, RING_CAP);
+        assert!(st.ring.graphics.seeds().iter().any(|m| matches!(m, DaemonMsg::Image(frame) if Image::decode_frame(frame).is_some_and(|img| img.id == 7))));
+    }
+
+    fn assert_reattach_keeps_visible_image(vary_delete_id: bool) {
+        use crate::core::kitty_graphics::Image;
+        let mut st = test_state(true);
+        let img = Image {
+            id: 7,
+            placement: 1,
+            width: 1,
+            height: 1,
+            data: vec![1, 2, 3, 4],
+            ..Image::default()
+        };
+        record_ordered_output(&mut st, b"", &[GraphicsFrame::Image(img.encode_frame())]);
+        for n in 0..1024 {
+            let unrelated = ImageDelete {
+                target: b'i',
+                id: if vary_delete_id { 99 + n } else { 99 },
+                placement: 0,
+            };
+            record_ordered_output(&mut st, b"", &[GraphicsFrame::Delete(unrelated.encode())]);
+        }
+        let mut messages = Vec::new();
+        st.ring.replay(&mut |msg| messages.push(msg));
+        assert!(
+            messages.iter().any(|msg| match msg {
+                DaemonMsg::Image(frame) => Image::decode_frame(frame)
+                    .is_some_and(|image| image.id == 7 && !image.transmit_only),
+                DaemonMsg::GraphicsAnchor {
+                    alt: false,
+                    row: 0,
+                    col: 0,
+                    image: false,
+                    frame,
+                } => crate::core::kitty_graphics::Placement::decode_frame(frame)
+                    .is_some_and(|placement| placement.id == 7),
+                _ => false,
+            }),
+            "replay must restore the image's visible placement, not only its pixels"
+        );
+    }
+
+    #[test]
+    fn reattach_keeps_visible_image_after_repeated_deletes() {
+        assert_reattach_keeps_visible_image(false);
+    }
+
+    #[test]
+    fn reattach_keeps_visible_image_after_distinct_deletes() {
+        assert_reattach_keeps_visible_image(true);
+    }
+
+    #[test]
+    fn reattach_keeps_visible_image_after_text_eviction() {
+        use crate::core::kitty_graphics::Image;
+        let mut st = test_state(true);
+        let image = Image {
+            id: 7,
+            placement: 1,
+            width: 1,
+            height: 1,
+            data: vec![1, 2, 3, 4],
+            ..Image::default()
+        };
+        record_ordered_output(&mut st, b"", &[GraphicsFrame::Image(image.encode_frame())]);
+        // Cursor positioning does not scroll the image off the screen, but
+        // enough of it still forces the original placement out of the ring.
+        let moves = b"\x1b[1;1H".repeat(RING_CAP / 6 + 1);
+        record_output(&mut st, &moves);
+        let mut messages = Vec::new();
+        st.ring.replay(&mut |msg| messages.push(msg));
+        assert!(
+            messages.iter().any(|msg| match msg {
+                DaemonMsg::Image(frame) => Image::decode_frame(frame)
+                    .is_some_and(|image| image.id == 7 && !image.transmit_only),
+                DaemonMsg::GraphicsAnchor {
+                    alt: false,
+                    row: 0,
+                    col: 0,
+                    image: false,
+                    frame,
+                } => crate::core::kitty_graphics::Placement::decode_frame(frame)
+                    .is_some_and(|placement| placement.id == 7),
+                _ => false,
+            }),
+            "replay must restore the visible placement after text eviction"
+        );
+    }
+
+    #[test]
+    fn live_snapshot_survives_changing_events_and_text_eviction() {
+        use crate::core::kitty_graphics::{Image, Placement};
+        let mut st = test_state(true);
+        record_output(&mut st, b"\x1b[3;5H");
+        let img = Image {
+            id: 7,
+            placement: 1,
+            width: 1,
+            height: 1,
+            data: vec![1, 2, 3, 4],
+            ..Image::default()
+        };
+        record_ordered_output(&mut st, b"", &[GraphicsFrame::Image(img.encode_frame())]);
+        let changing = Image {
+            id: 8,
+            ..img.clone()
+        };
+        let place = Placement {
+            id: 8,
+            placement: 5,
+            cols: 2,
+            rows: 3,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+        };
+        for _ in 0..400 {
+            record_ordered_output(
+                &mut st,
+                b"",
+                &[
+                    GraphicsFrame::Image(changing.encode_frame()),
+                    GraphicsFrame::Place(place.encode_frame()),
+                    GraphicsFrame::Delete(
+                        ImageDelete {
+                            target: b'I',
+                            id: 8,
+                            placement: 0,
+                        }
+                        .encode(),
+                    ),
+                ],
+            );
+        }
+        // Cursor addressing is non-scrolling, so the original anchor remains.
+        record_output(&mut st, &b"\x1b[1;1H".repeat(RING_CAP / 6 + 1));
+        assert_eq!(st.ring.len, RING_CAP - (RING_CAP % 6));
+        let mut messages = Vec::new();
+        st.ring.replay(&mut |msg| messages.push(msg));
+        let start = messages
+            .iter()
+            .position(|m| matches!(m, DaemonMsg::GraphicsReset))
+            .unwrap();
+        let snapshot = &messages[start..];
+        assert!(snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { alt: false, row: 2, col: 4, image: false, frame } if Placement::decode_frame(frame).is_some_and(|p| p.id == 7 && p.placement == 1))));
+        assert!(!snapshot.iter().any(|m| matches!(m, DaemonMsg::GraphicsAnchor { frame, image: false, .. } if Placement::decode_frame(frame).is_some_and(|p| p.id == 8))));
+        assert!(matches!(snapshot.last(), Some(DaemonMsg::GraphicsEnd)));
+    }
+
+    #[test]
+    fn reattach_replays_images_at_their_original_positions() {
+        use crate::core::kitty_graphics::{Image, Placement};
+        let mut st = test_state(true);
+        let old = Image {
+            id: 7,
+            width: 1,
+            height: 1,
+            data: vec![1, 2, 3, 4],
+            transmit_only: true,
+            ..Image::default()
+        };
+        let new = Image {
+            data: vec![5, 6, 7, 8],
+            ..old.clone()
+        };
+        let place = Placement {
+            id: 7,
+            placement: 1,
+            cols: 1,
+            rows: 1,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x: 0,
+            cell_y: 0,
+            z_index: 0,
+        };
+        record_ordered_output(
+            &mut st,
+            b"before",
+            &[
+                GraphicsFrame::Image(old.encode_frame()),
+                GraphicsFrame::Output(b"before".to_vec()),
+            ],
+        );
+        // Move the original upload before the retained text boundary.
+        record_output(&mut st, &vec![b'x'; RING_CAP]);
+        record_ordered_output(
+            &mut st,
+            b"AB",
+            &[
+                GraphicsFrame::Output(b"A".to_vec()),
+                GraphicsFrame::Place(place.encode_frame()),
+                GraphicsFrame::Delete(
+                    ImageDelete {
+                        target: b'I',
+                        id: 7,
+                        placement: 0,
+                    }
+                    .encode(),
+                ),
+                GraphicsFrame::Image(new.encode_frame()),
+                GraphicsFrame::Output(b"B".to_vec()),
+            ],
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        replay_state(&st, &tx, false);
+        drop(tx);
+        let messages: Vec<_> = rx.into_iter().collect();
+        let reset = messages
+            .iter()
+            .position(|msg| matches!(msg, DaemonMsg::GraphicsReset))
+            .unwrap();
+        let events: Vec<_> = messages[..reset]
+            .iter()
+            .filter(|msg| {
+                matches!(
+                    msg,
+                    DaemonMsg::Image(_) | DaemonMsg::PlaceImage(_) | DaemonMsg::DeleteImage(_)
+                )
+            })
+            .collect();
+        assert_eq!(events.len(), 4);
+        assert!(
+            matches!(&events[0], DaemonMsg::Image(frame) if Image::decode_frame(frame).unwrap().data == old.data && frame[57] & 0x0c == 0x04)
+        );
+        assert!(matches!(&events[1], DaemonMsg::PlaceImage(_)));
+        assert!(
+            matches!(&events[2], DaemonMsg::DeleteImage(frame) if ImageDelete::decode(frame).unwrap().target == b'I')
+        );
+        assert!(
+            matches!(&events[3], DaemonMsg::Image(frame) if Image::decode_frame(frame).unwrap().data == new.data)
+        );
+        let snapshot = &messages[reset + 1..];
+        assert!(snapshot.iter().any(|m| matches!(m, DaemonMsg::Image(frame) if Image::decode_frame(frame).is_some_and(|image| image.data == new.data && image.transmit_only))));
+        assert!(
+            !snapshot
+                .iter()
+                .any(|m| matches!(m, DaemonMsg::GraphicsAnchor { .. }))
+        );
+        assert!(matches!(snapshot.last(), Some(DaemonMsg::GraphicsEnd)));
+    }
 
     #[test]
     fn a_shell_that_cannot_run_is_named_once_not_wrapped_four_deep() {
@@ -6813,16 +7322,17 @@ mod tests {
         let sink = Sink::default();
         let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(sink.clone()));
         let mut st = test_state(true);
-        let da1 = detached_reply(Query::DeviceAttributes, false);
+        let da1 = detached_reply(Query::DeviceAttributes, false, ws(80, 24));
         let read = |st: &mut PaneState, bytes: &[u8]| {
             record_output(st, bytes);
-            answer_queries(&writer, &detached_queries(st));
+            let (owed, size) = owed_queries(st);
+            answer_queries(&writer, &owed, size);
             std::mem::take(&mut *sink.0.lock().unwrap())
         };
 
         assert_eq!(
             read(&mut st, b"\x1b]11;?\x07\x1b[c\x1b[0c"),
-            [da1, da1].concat()
+            [da1.clone(), da1.clone()].concat()
         );
         assert!(read(&mut st, b"\x1b[").is_empty());
         assert_eq!(
@@ -6857,10 +7367,70 @@ mod tests {
         );
     }
 
+    /// pi sizes every image it draws from `CSI 16 t`, and no client emulator
+    /// answers it (vte hands 14 and 18 out, not 16) — so the daemon has to, even
+    /// with a window attached. An unsized pane stays silent rather than
+    /// answering `0;0`, which a sender would divide by.
+    #[test]
+    fn the_cell_size_query_is_answered_by_the_daemon_whether_or_not_a_client_is_attached() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(sink.clone()));
+        let mut st = test_state(true);
+        let (tx, _rx) = mpsc::channel();
+        st.subscriber = Some(tx);
+
+        let read = |st: &mut PaneState, bytes: &[u8]| {
+            record_output(st, bytes);
+            let (owed, size) = owed_queries(st);
+            answer_queries(&writer, &owed, size);
+            std::mem::take(&mut *sink.0.lock().unwrap())
+        };
+
+        assert_eq!(
+            read(&mut st, b"\x1b[16t"),
+            b"\x1b[6;16;8t".to_vec(),
+            "cell height then width, from the pane's own metrics"
+        );
+        assert!(
+            read(&mut st, b"\x1b[").is_empty(),
+            "split, not answered yet"
+        );
+        assert_eq!(read(&mut st, b"16t"), b"\x1b[6;16;8t".to_vec());
+        // `CSI 15 t` / `CSI 17 t` are other reports; only 16 is ours.
+        assert!(read(&mut st, b"\x1b[15t\x1b[17t").is_empty());
+
+        // A pane nobody has sized yet has no cell size to report.
+        let mut unsized_pane = test_state(true);
+        unsized_pane.ring = ReplayRing::new(WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 0,
+            cell_h: 0,
+        });
+        assert!(read(&mut unsized_pane, b"\x1b[16t").is_empty());
+    }
+
     #[test]
     fn a_detached_colour_scheme_query_reports_the_theme_the_window_last_drew() {
-        assert_eq!(detached_reply(Query::ColorScheme, true), b"\x1b[?997;1n");
-        assert_eq!(detached_reply(Query::ColorScheme, false), b"\x1b[?997;2n");
+        assert_eq!(
+            detached_reply(Query::ColorScheme, true, ws(80, 24)),
+            b"\x1b[?997;1n"
+        );
+        assert_eq!(
+            detached_reply(Query::ColorScheme, false, ws(80, 24)),
+            b"\x1b[?997;2n"
+        );
     }
 
     #[test]
@@ -8546,6 +9116,49 @@ mod tests {
     /// A kitty delete (`a=d`) is lifted out and forwarded as a `DeleteImage`
     /// selector, leaving the surrounding text intact in the ring.
     #[test]
+    fn reader_forwards_graphics_placements() {
+        use crate::core::kitty_graphics::Placement;
+
+        let state = Arc::new(Mutex::new(test_state(true)));
+        let (sub_tx, sub_rx) = mpsc::channel();
+        state.lock().unwrap().subscriber = Some(sub_tx);
+
+        let handle = DaemonPane::spawn_reader(
+            state.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(OutputGate::new()),
+            Box::new(std::io::Cursor::new(
+                b"x\x1b_Ga=p,i=7,c=4,r=2,y=128,h=192\x1b\\y".to_vec(),
+            )),
+            null_writer(),
+            || false,
+            ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| None),
+                cwd: Box::new(|| None),
+            },
+            Arc::new(DeathReporter::new(|| {})),
+        );
+        handle.join().unwrap();
+
+        assert_eq!(state.lock().unwrap().ring.flatten(), b"xy");
+        // In stream order, like a delete: the text before the placement, the
+        // placement, then the text after it. A sender that re-places on every
+        // repaint interleaves them exactly this way.
+        assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"x"));
+        match sub_rx.try_recv() {
+            Ok(DaemonMsg::PlaceImage(frame)) => {
+                let p = Placement::decode_frame(&frame).expect("decodable placement frame");
+                assert_eq!((p.id, p.cols, p.rows), (7, 4, 2));
+                assert_eq!((p.src_y, p.src_h), (128, 192));
+            }
+            other => panic!("expected PlaceImage, got {other:?}"),
+        }
+        assert!(matches!(sub_rx.try_recv(), Ok(DaemonMsg::Output(b)) if b == b"y"));
+    }
+
+    #[test]
     fn reader_forwards_graphics_deletes() {
         let state = Arc::new(Mutex::new(test_state(true)));
         let (sub_tx, sub_rx) = mpsc::channel();
@@ -8738,6 +9351,15 @@ mod tests {
 
         assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("tty7"));
         assert_eq!(env.get("FORCE_HYPERLINK").map(String::as_str), Some("1"));
+        // Pi picks its renderer from a TERM_PROGRAM allowlist, and tty7 is not on
+        // it. These are its documented overrides, and both answers are true of
+        // this pane — the alternative, naming ourselves `kitty`, would be a lie
+        // told to get past a string compare.
+        assert_eq!(env.get("PI_HYPERLINKS").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("PI_IMAGE_PROTOCOL").map(String::as_str),
+            Some("kitty")
+        );
         assert_eq!(
             env.get("TERM_PROGRAM_VERSION").map(String::as_str),
             Some(version)
