@@ -2282,6 +2282,18 @@ impl TerminalView {
         crate::ui::remote_workspace::workspace_accepts_input(cx, ws)
     }
 
+    /// See [`RemoteTerminal::replay_settled`]: raised once the link this pane
+    /// adopted last has finished replaying.
+    pub fn replay_settled(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.terminal.replay_settled()
+    }
+
+    /// Whether the app last declared this pane on screen (see
+    /// [`declare_displayed`]).
+    pub fn is_displayed(&self) -> bool {
+        self.displayed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn relink_plan(&self) -> (u64, TermSize, u16, u16) {
         (
             self.pane_id,

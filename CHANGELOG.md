@@ -222,6 +222,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **After a reconnect, the tab on screen comes back first** — Reconnecting to
+  a machine replays every pane's history over the one link, and every pane
+  used to ask at once, so the pane you were looking at got a thirtieth of the
+  link and finished with all the others. Now each window's tab on screen is
+  relinked first and has the link to itself until its replay is through; the
+  other tabs follow, most recently used first. Switching to another tab while
+  that is under way brings that tab forward too.
+
 - **A folder group's pin is a marker, not a button** — The pin on a pinned
   folder group's header used to unpin the group on a single click, with no
   undo, scattering its tabs back into auto groups. It now only marks the group
