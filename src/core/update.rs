@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use tty7_core::core::github::token::{self, Token};
 use tty7_core::daemon::install::AssetFetcher as _;
 
 use crate::core::config::{Config, UpdateChannel};
@@ -1875,18 +1876,53 @@ fn build_http_client(manual_proxy: Option<&str>) -> Result<ReqwestClient> {
     }
 }
 
+const GITHUB_API_ROOT: &str = "https://api.github.com/";
+
+/// The token for a request to `url`, if it should carry one.
+///
+/// Only the REST API gets it. `nightly.json` is a release asset on github.com
+/// that redirects to a storage host, and neither needs nor should see it.
+fn token_for<'a>(url: &str, token: Option<&'a Token>) -> Option<&'a Token> {
+    token.filter(|_| url.starts_with(GITHUB_API_ROOT))
+}
+
+async fn send_get(
+    client: &ReqwestClient,
+    url: &str,
+    token: Option<&Token>,
+) -> Result<http_client::Response<AsyncBody>> {
+    let mut request = http_client::Request::get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .follow_redirects(RedirectPolicy::FollowAll);
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {}", token.expose()));
+    }
+    let request = request
+        .body(AsyncBody::default())
+        .context("building request")?;
+    client.send(request).await.context("sending the request")
+}
+
+/// GETs `url` and parses the JSON it answers with.
+///
+/// With a token the check is counted against the user's own quota (5,000 an
+/// hour) instead of the 60 an hour GitHub allows each IP address anonymously,
+/// which every machine and tool behind one home router shares and which is
+/// easily spent before tty7 gets to ask. A token GitHub rejects (revoked,
+/// expired) falls back to an anonymous request, so a stale `gh` login never
+/// costs the user their updates.
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     client: &ReqwestClient,
     url: &str,
+    token: Option<&Token>,
 ) -> Result<T> {
-    let request = http_client::Request::get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .follow_redirects(RedirectPolicy::FollowAll)
-        .body(AsyncBody::default())
-        .context("building request")?;
-
-    let mut response = client.send(request).await.context("sending the request")?;
+    let token = token_for(url, token);
+    let mut response = send_get(client, url, token).await?;
+    if token.is_some() && response.status().as_u16() == 401 {
+        log::warn!("update check: GitHub rejected the token; retrying anonymously");
+        response = send_get(client, url, None).await?;
+    }
 
     if !response.status().is_success() {
         let status = response.status().as_u16();
@@ -1980,7 +2016,13 @@ async fn fetch_latest_release(
     manual_proxy: Option<String>,
 ) -> Result<(LatestRelease, String)> {
     let client = build_http_client(manual_proxy.as_deref())?;
-    let mut release: LatestRelease = fetch_json(&client, &release_endpoint(channel))
+    // The same token the GitHub panel borrows (GH_TOKEN, GITHUB_TOKEN, then
+    // `gh auth token`). Resolving it may run `gh`, so off the UI thread.
+    let token = smol::unblock(token::resolve_token_from_system)
+        .await
+        .map(|(token, _)| token);
+    let token = token.as_ref();
+    let mut release: LatestRelease = fetch_json(&client, &release_endpoint(channel), token)
         .await
         .context("requesting the release")?;
     if channel == UpdateChannel::Stable && !release.is_stable_desktop() {
@@ -1991,6 +2033,7 @@ async fn fetch_latest_release(
             fetch_json(
                 &client,
                 &format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}"),
+                token,
             )
             .await
             .context("requesting desktop releases")
@@ -2037,7 +2080,7 @@ async fn resolve_version(client: &ReqwestClient, release: &LatestRelease) -> Opt
         .iter()
         .find(|asset| asset.name == NIGHTLY_MANIFEST)
     {
-        match fetch_json::<NightlyManifest>(client, &asset.browser_download_url).await {
+        match fetch_json::<NightlyManifest>(client, &asset.browser_download_url, None).await {
             Ok(manifest) if parse_version(&manifest.version).is_some() => {
                 return Some(manifest.version);
             }
@@ -3037,6 +3080,23 @@ fn is_update_available(latest: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_goes_to_the_rest_api_and_nowhere_else() {
+        let token = Token::new("ghp_example").unwrap();
+        assert!(token_for(&release_endpoint(UpdateChannel::Nightly), Some(&token)).is_some());
+        assert!(token_for(&release_endpoint(UpdateChannel::Stable), Some(&token)).is_some());
+        assert!(
+            token_for(
+                "https://github.com/l0ng-ai/tty7/releases/download/nightly/nightly.json",
+                Some(&token)
+            )
+            .is_none()
+        );
+        // A host that merely starts with the API's name is not the API.
+        assert!(token_for("https://api.github.com.example.net/x", Some(&token)).is_none());
+        assert!(token_for(&release_endpoint(UpdateChannel::Nightly), None).is_none());
+    }
 
     #[test]
     fn stable_desktop_fallback_reads_past_a_page_of_mobile_releases() {
