@@ -74,9 +74,11 @@ src/terminal/history.rs|std::fs::
 
 # Completion is already remote-aware: a remote pane is signalled by `cwd: None`,
 # which disables exactly these local-filesystem candidate sources in favour of
-# `remote_path_request` / `remote_path_candidates`. The `$PATH` scan is likewise
-# this machine's `$PATH`, deliberately withheld from remote panes.
+# `remote_path_request` / `remote_path_candidates`. The `$PATH` scan and
+# `shell-commands-{zsh,bash}` (under the local config dir) are likewise this
+# machine's state, deliberately withheld from remote and foreign panes.
 src/terminal/completion.rs|std::fs::read_dir
+src/terminal/completion.rs|std::fs::read_to_string
 src/terminal/completion.rs|.is_absolute()
 
 # Bundled completion specs shipped in `assets/completions`, resolved from the
