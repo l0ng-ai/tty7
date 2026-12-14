@@ -259,8 +259,10 @@ if [[ $- == *i* ]] && [[ -z "$TTY7_SHELL_INTEGRATION" ]]; then
   if [[ -n "$TTY7_CONFIG_DIR" && -d "$TTY7_CONFIG_DIR" ]]; then
     __tty7_cmds_tmp="$TTY7_CONFIG_DIR/.shell-commands-bash.$$"
     if builtin compgen -a -A function 2>/dev/null | while IFS= read -r __c; do
-      [[ -n "$__c" && "$__c" != _* && "$__c" != *[[:space:]]* ]] && builtin printf '%s\n' "$__c"
-    done > "$__tty7_cmds_tmp" 2>/dev/null; then
+      if [[ -n "$__c" && "$__c" != _* && "$__c" != *[[:space:]]* ]]; then
+        builtin printf '%s\n' "$__c"
+      fi
+    done > "$__tty7_cmds_tmp" 2>/dev/null && [[ -s "$__tty7_cmds_tmp" ]]; then
       command mv -f "$__tty7_cmds_tmp" "$TTY7_CONFIG_DIR/shell-commands-bash" 2>/dev/null \
         || command rm -f "$__tty7_cmds_tmp" 2>/dev/null
     else
@@ -3945,7 +3947,7 @@ mod tests {
                 "shopt -s expand_aliases\nalias ll='ls -la'\nmy_bash_fn() {{ :; }}\n_hidden_bash() {{ :; }}\n{BASH_INTEGRATION}"
             );
             std::fs::write(&rc, bashrc).unwrap();
-            let out = std::process::Command::new(bash)
+            let out = std::process::Command::new(&bash)
                 .args([
                     "--rcfile",
                     rc.to_str().unwrap(),
@@ -3972,6 +3974,36 @@ mod tests {
             );
             assert!(
                 !lines.contains(&"_hidden_bash"),
+                "underscore helper must be excluded: {lines:?}"
+            );
+
+            // Regression: when the last symbol from `compgen -a -A function` starts
+            // with `_`, the while loop's exit status must not drop the whole export.
+            let underscore_last_dir = tempfile::tempdir().expect("tempdir");
+            let underscore_rc = underscore_last_dir.path().join("bashrc");
+            let underscore_bashrc = format!(
+                "shopt -s expand_aliases\nalias ll='ls -la'\n_zzz_last() {{ :; }}\n{BASH_INTEGRATION}"
+            );
+            std::fs::write(&underscore_rc, underscore_bashrc).unwrap();
+            let _ = std::process::Command::new(&bash)
+                .args([
+                    "--rcfile",
+                    underscore_rc.to_str().unwrap(),
+                    "-i",
+                    "-c",
+                    "true",
+                ])
+                .env("TTY7_CONFIG_DIR", underscore_last_dir.path())
+                .env_remove("TTY7_SHELL_INTEGRATION")
+                .output()
+                .expect("run bash with trailing underscore fn");
+            let exported =
+                std::fs::read_to_string(underscore_last_dir.path().join("shell-commands-bash"))
+                    .expect("shell-commands-bash written when last function starts with _");
+            let lines: Vec<&str> = exported.lines().collect();
+            assert!(lines.contains(&"ll"), "missing ll in {lines:?}");
+            assert!(
+                !lines.contains(&"_zzz_last"),
                 "underscore helper must be excluded: {lines:?}"
             );
         }

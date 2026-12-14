@@ -78,7 +78,7 @@ src/terminal/history.rs|std::fs::
 # `shell-commands-{zsh,bash}` (under the local config dir) are likewise this
 # machine's state, deliberately withheld from remote and foreign panes.
 src/terminal/completion.rs|std::fs::read_dir
-src/terminal/completion.rs|std::fs::read_to_string
+src/terminal/completion.rs|std::fs::File::open
 src/terminal/completion.rs|.is_absolute()
 
 # Bundled completion specs shipped in `assets/completions`, resolved from the

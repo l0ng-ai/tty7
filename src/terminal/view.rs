@@ -13990,16 +13990,8 @@ mod gpui_tests {
     fn case_insensitive_path_tab_keeps_the_native_prompt_active(cx: &mut TestAppContext) {
         crate::core::config::pin_test_config_dir();
         let (window, mut daemon) = harness(cx);
-        let dir = std::env::temp_dir().join(format!(
-            "tty7-view-case-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_path_buf();
         std::fs::write(dir.join("README.md"), b"").unwrap();
         std::fs::write(dir.join("README.zh-CN.md"), b"").unwrap();
 
@@ -14053,7 +14045,6 @@ mod gpui_tests {
             None,
             "nothing should be handed to the shell PTY"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
