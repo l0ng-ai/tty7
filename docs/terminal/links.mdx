@@ -24,8 +24,18 @@ instead.
 Both absolute and relative paths are detected. A relative one is measured
 against the directory the pane is working in, and then against the repository
 around it — which is what makes a path a build tool printed from the workspace
-root resolve while the shell sits in a member directory. A path that matches
-nothing under either says so rather than doing nothing.
+root resolve while the shell sits in a member directory.
+
+A coding agent often works somewhere other than the pane's directory - the
+repository next door, or a subfolder - and names files from there. When a
+clicked relative path is under neither root, the click goes looking for it:
+first in the folders above the pane's directory, then anywhere inside the pane's
+directory and its repository (a file whose path ends in what was printed), then
+in each folder beside the repository. The first match opens, and the folder it
+was measured from is remembered for that pane, so the next path the agent
+prints underlines straight away. Only a path with a folder in it is looked for
+this way; a bare file name could be any of a dozen files. A path the search
+cannot find either says so rather than doing nothing.
 
 Paths in a pane connected to another machine are resolved *on that machine*,
 so the underline appears a moment after the pointer settles rather than
