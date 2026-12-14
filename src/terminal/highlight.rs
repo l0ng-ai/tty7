@@ -54,7 +54,8 @@ fn assignment_prefix_end(chars: &[char], start: usize) -> Option<usize> {
     }
 }
 
-fn scan_assignment(chars: &[char], start: usize, val_start: usize, spans: &mut Vec<Span>) -> usize {
+fn try_scan_assignment(chars: &[char], start: usize, spans: &mut Vec<Span>) -> Option<usize> {
+    let val_start = assignment_prefix_end(chars, start)?;
     let n = chars.len();
     let mut i = val_start;
     let mut seg_start = start;
@@ -85,7 +86,7 @@ fn scan_assignment(chars: &[char], start: usize, val_start: usize, spans: &mut V
             kind: TokenKind::Arg,
         });
     }
-    i
+    Some(i)
 }
 
 pub fn highlight(line: &str) -> Vec<Span> {
@@ -142,8 +143,8 @@ pub fn highlight(line: &str) -> Vec<Span> {
             continue;
         }
 
-        if expect_command && let Some(val_start) = assignment_prefix_end(&chars, i) {
-            i = scan_assignment(&chars, i, val_start, &mut spans);
+        if expect_command && let Some(end) = try_scan_assignment(&chars, i, &mut spans) {
+            i = end;
             continue;
         }
 
@@ -180,6 +181,13 @@ mod tests {
         highlight(line)
             .into_iter()
             .map(|s| (s.text, s.kind))
+            .collect()
+    }
+
+    fn non_ws_kinds(line: &str) -> Vec<(String, TokenKind)> {
+        kinds(line)
+            .into_iter()
+            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
             .collect()
     }
 
@@ -266,12 +274,8 @@ mod tests {
     fn multiple_env_assignments_before_command() {
         let line = r#"TTY7_LOG=debug TTY7_RUNTIME_DIR="/tmp/tty7-dev" TTY7_CONFIG_DIR="/tmp/tty7-dev" ./target/debug/tty7-app"#;
         assert_tiles(line);
-        let non_ws: Vec<_> = kinds(line)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws,
+            non_ws_kinds(line),
             vec![
                 ("TTY7_LOG=debug".into(), TokenKind::Arg),
                 ("TTY7_RUNTIME_DIR=".into(), TokenKind::Arg),
@@ -287,12 +291,8 @@ mod tests {
     fn single_unquoted_env_with_path_value_before_command() {
         let line = "TTY7_RUNTIME_DIR=/tmp/tty7-dev ./app --flag /x";
         assert_tiles(line);
-        let non_ws: Vec<_> = kinds(line)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws,
+            non_ws_kinds(line),
             vec![
                 ("TTY7_RUNTIME_DIR=/tmp/tty7-dev".into(), TokenKind::Arg),
                 ("./app".into(), TokenKind::Command),
@@ -306,12 +306,8 @@ mod tests {
     fn empty_and_append_env_assignments() {
         let line = "FOO= BAR+=baz cmd";
         assert_tiles(line);
-        let non_ws: Vec<_> = kinds(line)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws,
+            non_ws_kinds(line),
             vec![
                 ("FOO=".into(), TokenKind::Arg),
                 ("BAR+=baz".into(), TokenKind::Arg),
@@ -324,12 +320,8 @@ mod tests {
     fn quoted_and_concatenated_env_values() {
         let line = r#"A="x | y" B='a # b' C="a \"q\" b" PATH="$HOME/bin":/usr/bin cmd"#;
         assert_tiles(line);
-        let non_ws: Vec<_> = kinds(line)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws,
+            non_ws_kinds(line),
             vec![
                 ("A=".into(), TokenKind::Arg),
                 ("\"x | y\"".into(), TokenKind::StringLit),
@@ -349,12 +341,8 @@ mod tests {
     fn escaped_space_in_unquoted_assignment() {
         let line = r"FOO=hello\ world cmd";
         assert_tiles(line);
-        let non_ws: Vec<_> = kinds(line)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws,
+            non_ws_kinds(line),
             vec![
                 (r"FOO=hello\ world".into(), TokenKind::Arg),
                 ("cmd".into(), TokenKind::Command),
@@ -366,12 +354,8 @@ mod tests {
     fn env_assignments_after_operators() {
         let line1 = r#"echo hi | A=1 B="2" grep hi"#;
         assert_tiles(line1);
-        let non_ws1: Vec<_> = kinds(line1)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws1,
+            non_ws_kinds(line1),
             vec![
                 ("echo".into(), TokenKind::Command),
                 ("hi".into(), TokenKind::Arg),
@@ -386,12 +370,8 @@ mod tests {
 
         let line2 = "a && X=1 Y=2 b";
         assert_tiles(line2);
-        let non_ws2: Vec<_> = kinds(line2)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws2,
+            non_ws_kinds(line2),
             vec![
                 ("a".into(), TokenKind::Command),
                 ("&&".into(), TokenKind::Operator),
@@ -435,12 +415,8 @@ mod tests {
     fn hash_in_assignment_vs_comment() {
         let line1 = "COLOR=#fff cmd";
         assert_tiles(line1);
-        let non_ws1: Vec<_> = kinds(line1)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws1,
+            non_ws_kinds(line1),
             vec![
                 ("COLOR=#fff".into(), TokenKind::Arg),
                 ("cmd".into(), TokenKind::Command),
@@ -449,12 +425,8 @@ mod tests {
 
         let line2 = "FOO=bar # comment";
         assert_tiles(line2);
-        let non_ws2: Vec<_> = kinds(line2)
-            .into_iter()
-            .filter(|(_, kind)| *kind != TokenKind::Whitespace)
-            .collect();
         assert_eq!(
-            non_ws2,
+            non_ws_kinds(line2),
             vec![
                 ("FOO=bar".into(), TokenKind::Arg),
                 ("# comment".into(), TokenKind::Comment),
@@ -474,5 +446,48 @@ mod tests {
                 ("\"open bar".into(), TokenKind::StringLit),
             ]
         );
+    }
+
+    #[test]
+    fn quote_escape_edge_cases() {
+        for (line, expected) in [
+            (
+                r#"echo "a \"b\" c" next"#,
+                vec![
+                    ("echo", TokenKind::Command),
+                    (r#""a \"b\" c""#, TokenKind::StringLit),
+                    ("next", TokenKind::Arg),
+                ],
+            ),
+            (
+                r#"echo "a\\" next"#,
+                vec![
+                    ("echo", TokenKind::Command),
+                    (r#""a\\""#, TokenKind::StringLit),
+                    ("next", TokenKind::Arg),
+                ],
+            ),
+            (
+                r"echo 'a\' next",
+                vec![
+                    ("echo", TokenKind::Command),
+                    (r"'a\'", TokenKind::StringLit),
+                    ("next", TokenKind::Arg),
+                ],
+            ),
+            (r"FOO=bar\", vec![(r"FOO=bar\", TokenKind::Arg)]),
+            (
+                r#"echo "open\"#,
+                vec![
+                    ("echo", TokenKind::Command),
+                    (r#""open\"#, TokenKind::StringLit),
+                ],
+            ),
+        ] {
+            assert_tiles(line);
+            let want: Vec<(String, TokenKind)> =
+                expected.into_iter().map(|(s, k)| (s.into(), k)).collect();
+            assert_eq!(non_ws_kinds(line), want, "line={line:?}");
+        }
     }
 }
