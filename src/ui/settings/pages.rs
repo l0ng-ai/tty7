@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::kit::{self, BtnKind, Stepper, Tk, fs};
 use super::shell::{MenuEntry, SearchOption};
 use super::*;
+use crate::core::config::SidebarAutoGrouping;
 
 impl Tty7App {
     pub(crate) fn render_settings_general(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1402,6 +1403,11 @@ impl Tty7App {
             TabBarPosition::Left => 1,
         };
         let sidebar_auto_grouping = cfg.sidebar_auto_grouping;
+        let grouping_idx = match sidebar_auto_grouping {
+            SidebarAutoGrouping::Repo => 0,
+            SidebarAutoGrouping::RepoOrDirectory => 1,
+            SidebarAutoGrouping::Off => 2,
+        };
         let confirm_idx = match cfg.confirm_close {
             ConfirmClose::Never => 0,
             ConfirmClose::WhenBusy => 1,
@@ -1457,11 +1463,23 @@ impl Tty7App {
                 );
             },
         );
-        let grouping = self.settings_switch(
+        let grouping = self.settings_choice(
             "wt-sidebar-auto-grouping",
-            sidebar_auto_grouping,
+            &[
+                t(L10nKey::SettingsByRepo),
+                t(L10nKey::SettingsByRepoOrFolder),
+                t(L10nKey::SettingsFlat),
+            ],
+            grouping_idx,
             cx,
-            |this, on, _, cx| this.set_sidebar_auto_grouping(on, cx),
+            |this, ix, _, cx| {
+                let mode = match ix {
+                    0 => SidebarAutoGrouping::Repo,
+                    1 => SidebarAutoGrouping::RepoOrDirectory,
+                    _ => SidebarAutoGrouping::Off,
+                };
+                this.set_sidebar_auto_grouping(mode, cx);
+            },
         );
         self.settings_group(
             Some(t(L10nKey::SettingsTabs)),

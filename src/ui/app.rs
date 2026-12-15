@@ -4004,8 +4004,12 @@ impl Tty7App {
         self.update_config(cx, |cfg| cfg.tab_bar_position = pos);
     }
 
-    pub(crate) fn set_sidebar_auto_grouping(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.update_config(cx, |cfg| cfg.sidebar_auto_grouping = on);
+    pub(crate) fn set_sidebar_auto_grouping(
+        &mut self,
+        mode: crate::core::config::SidebarAutoGrouping,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.sidebar_auto_grouping = mode);
     }
 
     pub(crate) fn toggle_tab_sidebar(&mut self, cx: &mut Context<Self>) {

@@ -806,8 +806,11 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsTabBarPositionDesc => "Полоса сверху или боковая панель слева.",
         L10nKey::SettingsSidebarGrouping => "Автогруппировка",
         L10nKey::SettingsSidebarGroupingDesc => {
-            "Группировать незакреплённые вкладки по репозиторию Git, SSH-вкладки по хосту."
+            "Группировать незакреплённые вкладки по репозиторию Git, SSH-вкладки по хосту. «По репозиториям или папкам» относит вкладки вне репозитория к их рабочему каталогу; «Плоский список» отключает автогруппировку."
         }
+        L10nKey::SettingsByRepo => "По репозиториям",
+        L10nKey::SettingsByRepoOrFolder => "По репозиториям или папкам",
+        L10nKey::SettingsFlat => "Плоский список",
         L10nKey::DocumentDock => "Рядом с терминалом",
         L10nKey::DocumentFill => "На всё окно",
         L10nKey::SettingsNotifications => "Уведомления",
@@ -1203,7 +1206,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
             "трей меню состояние агент внимание системный значок tray menu bar status item agent attention system icon"
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
-            "вкладки группы автоматически репозиторий хост закрепить разгруппировать заголовок боковая панель папка tabs group grouping auto repo repository git ssh host pinned pin ungrouped header sidebar flat folder"
+            "вкладки группы автоматически репозиторий папка каталог хост закрепить разгруппировать заголовок боковая панель tabs group grouping auto repo repository folder directory cwd project git ssh host pinned pin ungrouped header sidebar flat"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "двойной щелчок слово путь выделение скобки почта double click word url path select semantic bracket email"

@@ -472,10 +472,11 @@ pub fn subject_path_of(ws: &Workspace, panes: &[PaneRecord]) -> Option<String> {
     // `work/urgent` down to `urgent`.
     //
     // A pinned folder is the strongest statement of what a workspace is
-    // about, so the most common one wins. Failing that, the repo most of the
-    // auto-grouped tabs were last filed under — a worktree counts toward the
-    // repo it belongs to, since the hint is the repo home — which is what the
-    // title read before groups could be pinned. A tab kept in a pinned group
+    // about, so the most common one wins. Failing that, the folder most of the
+    // auto-grouped tabs were last filed under — a repo home, or a plain
+    // directory under "By repository or folder", with a worktree counting
+    // toward the repo it belongs to — which is what the title read before
+    // groups could be pinned. A tab kept in a pinned group
     // casts no repo vote: it was put there by hand, as a hand-made group's tab
     // was before. Failing both, a pane's cwd.
     let folders = ws.tabs.iter().filter_map(|t| {
@@ -487,7 +488,7 @@ pub fn subject_path_of(ws: &Workspace, panes: &[PaneRecord]) -> Option<String> {
             return None;
         }
         match t.last_auto.as_ref()? {
-            AutoKey::Repo(home) => Some(home.to_string_lossy().into_owned()),
+            AutoKey::Repo(home) | AutoKey::Dir(home) => Some(home.to_string_lossy().into_owned()),
             AutoKey::SshHost(_) => None,
         }
     });

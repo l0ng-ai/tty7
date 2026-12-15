@@ -28,6 +28,13 @@ follows the tab's working directory, not its history: `cd` into another
 repository and the row moves; switching branches never does. When its last tab
 leaves, the group is gone.
 
+Under **Settings → General → Auto grouping → By repository or folder**, a tab
+whose working directory is known not to be in a repository is filed under that
+directory instead of Ungrouped, so a plain project folder gets a header of its
+own; `cd` into another folder moves the row just as entering another repository
+does. The default **By repository** leaves those tabs in Ungrouped. **Flat
+list** turns auto groups off.
+
 **Pinned groups** sit at the top, each marked ◆ beside its name, in the order
 you put them, and stay until you delete them — an empty one keeps its place
 with a **+ New Tab** row.
@@ -63,9 +70,10 @@ would), and <kbd>⌘ T</kbd> itself joins the group of the tab you are in.
 Groups, their order, and which ones are folded are kept with the workspace, so
 every window onto it — and the next launch — shows the same thing.
 
-**Settings → General → Auto grouping** turns auto groups off. The tabs you
-have not pinned then sit in one flat list below your pinned groups, which show
-either way.
+**Settings → General → Auto grouping** chooses **By repository** (the
+default), **By repository or folder**, or **Flat list**. The pinned groups show
+under every choice, and with **Flat list** the tabs you have not pinned sit in
+one flat list below them.
 
 ## What a row tells you
 

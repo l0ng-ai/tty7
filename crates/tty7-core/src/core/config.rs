@@ -291,12 +291,21 @@ pub struct Config {
     /// [`Self::editor_soft_wrap`].
     #[serde(default = "default_true")]
     pub editor_git_gutter: bool,
-    /// Whether the sidebar files tabs nobody pinned into groups of its own —
-    /// by repository, and by host for an SSH pane. Off, those tabs sit in one
-    /// flat list below the pinned groups, which are the user's and show
-    /// either way.
-    #[serde(default = "default_true")]
-    pub sidebar_auto_grouping: bool,
+    /// How the sidebar files tabs nobody pinned into groups of its own.
+    ///
+    /// [`SidebarAutoGrouping::Repo`] (the default) groups by repository, and
+    /// by host for an SSH pane. [`SidebarAutoGrouping::RepoOrDirectory`] does
+    /// the same but files a tab whose cwd is known not to be in a repository
+    /// under that working directory, so plain project folders get a header
+    /// instead of collecting in Ungrouped. [`SidebarAutoGrouping::Off`] leaves
+    /// those tabs in one flat list below the pinned groups, which are the
+    /// user's and show either way.
+    ///
+    /// Reads and writes the historical booleans (`true` is `Repo`, `false` is
+    /// `Off`); the folder mode is written as `"repo-or-directory"`, so files
+    /// that never choose it keep the shape older builds understand.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub sidebar_auto_grouping: SidebarAutoGrouping,
     #[serde(default, deserialize_with = "de_lenient")]
     pub notify_on_command_finish: NotifyMode,
     pub check_for_updates: bool,
@@ -616,6 +625,83 @@ pub enum NewTabPosition {
     End,
 }
 
+/// How the sidebar groups tabs nobody pinned into an auto group.
+///
+/// The field this sets has been a boolean since auto groups existed, so the
+/// two modes it had keep their spellings: `true` is [`Repo`] and `false` is
+/// [`Off`]. [`RepoOrDirectory`] is the "By repository or folder" mode that
+/// once lived under `sidebar_grouping`, restored here as a third value —
+/// written as `"repo-or-directory"` so a config that uses only the old two
+/// values reads and writes exactly as it did before.
+///
+/// [`Repo`]: SidebarAutoGrouping::Repo
+/// [`Off`]: SidebarAutoGrouping::Off
+/// [`RepoOrDirectory`]: SidebarAutoGrouping::RepoOrDirectory
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarAutoGrouping {
+    Off,
+    #[default]
+    Repo,
+    /// By repository where there is one; a tab whose cwd is known not to be
+    /// in a repo groups under that working directory instead of Ungrouped.
+    RepoOrDirectory,
+}
+
+impl SidebarAutoGrouping {
+    /// Whether auto groups are drawn at all. Pinned groups show either way.
+    pub fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl Serialize for SidebarAutoGrouping {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => ser.serialize_bool(false),
+            Self::Repo => ser.serialize_bool(true),
+            Self::RepoOrDirectory => ser.serialize_str("repo-or-directory"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SidebarAutoGrouping {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct GroupingVisitor;
+
+        impl serde::de::Visitor<'_> for GroupingVisitor {
+            type Value = SidebarAutoGrouping;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or one of \"repo\", \"repo-or-directory\", \"off\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, on: bool) -> Result<Self::Value, E> {
+                Ok(if on {
+                    SidebarAutoGrouping::Repo
+                } else {
+                    SidebarAutoGrouping::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "repo" => Ok(SidebarAutoGrouping::Repo),
+                    "repo-or-directory" | "repo-or-folder" => {
+                        Ok(SidebarAutoGrouping::RepoOrDirectory)
+                    }
+                    "off" | "none" => Ok(SidebarAutoGrouping::Off),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["repo", "repo-or-directory", "off"],
+                    )),
+                }
+            }
+        }
+
+        de.deserialize_any(GroupingVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TabBarPosition {
@@ -840,7 +926,7 @@ impl Default for Config {
             editor_markdown_preview: false,
             editor_lsp: true,
             editor_git_gutter: true,
-            sidebar_auto_grouping: true,
+            sidebar_auto_grouping: SidebarAutoGrouping::Repo,
             notify_on_command_finish: NotifyMode::Unfocused,
             check_for_updates: true,
             mobile_access: false,
@@ -1927,12 +2013,55 @@ mod tests {
 
     #[test]
     fn sidebar_auto_grouping_defaults_on_and_round_trips() {
-        assert!(Config::default().sidebar_auto_grouping);
+        assert_eq!(
+            Config::default().sidebar_auto_grouping,
+            SidebarAutoGrouping::Repo
+        );
+        // The historical booleans keep their meaning and their shape.
         let off: Config = serde_json::from_str(r#"{"sidebar_auto_grouping":false}"#).unwrap();
-        assert!(!off.sidebar_auto_grouping);
+        assert_eq!(off.sidebar_auto_grouping, SidebarAutoGrouping::Off);
         let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains(r#""sidebar_auto_grouping":false"#), "{json}");
         let back: Config = serde_json::from_str(&json).unwrap();
-        assert!(!back.sidebar_auto_grouping, "persisted");
+        assert_eq!(back.sidebar_auto_grouping, SidebarAutoGrouping::Off);
+        let on: Config = serde_json::from_str(r#"{"sidebar_auto_grouping":true}"#).unwrap();
+        assert_eq!(on.sidebar_auto_grouping, SidebarAutoGrouping::Repo);
+        assert!(
+            serde_json::to_string(&on)
+                .unwrap()
+                .contains(r#""sidebar_auto_grouping":true"#)
+        );
+
+        // "By repository or folder" round-trips as a string of its own.
+        let folders: Config =
+            serde_json::from_str(r#"{"sidebar_auto_grouping":"repo-or-directory"}"#).unwrap();
+        assert_eq!(
+            folders.sidebar_auto_grouping,
+            SidebarAutoGrouping::RepoOrDirectory
+        );
+        let json = serde_json::to_string(&folders).unwrap();
+        assert!(
+            json.contains(r#""sidebar_auto_grouping":"repo-or-directory""#),
+            "{json}"
+        );
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.sidebar_auto_grouping,
+            SidebarAutoGrouping::RepoOrDirectory
+        );
+        assert_eq!(
+            serde_json::from_str::<Config>(r#"{"sidebar_grouping":"repo-or-directory"}"#)
+                .unwrap()
+                .sidebar_auto_grouping,
+            SidebarAutoGrouping::Repo,
+            "the removed key is not resurrected"
+        );
+
+        // An unknown value falls back to the default instead of taking the
+        // whole config file down with it.
+        let garbage: Config =
+            serde_json::from_str(r#"{"sidebar_auto_grouping":"sideways"}"#).unwrap();
+        assert_eq!(garbage.sidebar_auto_grouping, SidebarAutoGrouping::Repo);
     }
 
     #[test]

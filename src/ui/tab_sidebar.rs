@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use std::path::{Path, PathBuf};
 
-use crate::core::config::Config;
+use crate::core::config::{Config, SidebarAutoGrouping};
 use crate::core::group_key::{
     AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
     place,
@@ -2370,7 +2370,7 @@ impl Tty7App {
     /// new group in the same edit.
     fn pin_auto_group_with(&mut self, key: AutoKey, also: Option<usize>, cx: &mut Context<Self>) {
         let mut group = match &key {
-            AutoKey::Repo(root) => PinnedGroup::folder(root),
+            AutoKey::Repo(root) | AutoKey::Dir(root) => PinnedGroup::folder(root),
             AutoKey::SshHost(host) => PinnedGroup::label(host.clone()),
         };
         group.collapsed = self.sidebar_groups.auto_collapsed.contains(&key);
@@ -2551,11 +2551,11 @@ impl Tty7App {
     /// Open a tab in the group drawn under `key` — a header's "+" and its
     /// menu's "New Tab".
     ///
-    /// A folder group opens in its folder, a repo group in its repo; a label
-    /// group has no directory of its own and opens where ⌘T would. The tab
-    /// joins a pinned group outright rather than waiting for its cwd to walk
-    /// in: a label group has nothing to walk into, and "new tab here" should
-    /// not depend on a probe.
+    /// A folder group opens in its folder, a repo or directory group in that
+    /// folder; a label group has no directory of its own and opens where ⌘T
+    /// would. The tab joins a pinned group outright rather than waiting for
+    /// its cwd to walk in: a label group has nothing to walk into, and "new
+    /// tab here" should not depend on a probe.
     pub(crate) fn new_tab_in_group(
         &mut self,
         key: GroupKey,
@@ -2568,7 +2568,7 @@ impl Tty7App {
                 .sidebar_groups
                 .get(*id)
                 .and_then(|g| g.folder_path().map(Path::to_path_buf)),
-            GroupKey::Auto(AutoKey::Repo(root)) => Some(root.clone()),
+            GroupKey::Auto(AutoKey::Repo(root) | AutoKey::Dir(root)) => Some(root.clone()),
             GroupKey::Auto(AutoKey::SshHost(_)) => None,
         };
         match folder {
@@ -2740,21 +2740,25 @@ impl Tty7App {
     }
 
     /// The auto group tab `tab` resolves to (rule 3): the host for an SSH
-    /// pane, otherwise the repo its cwd is in, otherwise none (Ungrouped).
+    /// pane, otherwise the repo its cwd is in — or, under "By repository or
+    /// folder", the cwd itself when it is known not to be in a repo —
+    /// otherwise none (Ungrouped).
     ///
     /// Remembered on the tab, and the memory is what answers while there is
     /// nothing to go on — a probe in flight, or a pane (a WSL one, say) whose
     /// paths no probe reaches — so a tab does not bounce through Ungrouped
     /// between one answer and the next.
     fn tab_auto_group(&self, tab: &Tab, cx: &gpui::App) -> Option<AutoKey> {
+        let grouping = cx.global::<Config>().sidebar_auto_grouping;
         let resolved = tab.pane.first_leaf().and_then(|leaf| {
             let view = leaf.terminal()?.read(cx);
             let host = ssh_host(view.remote_context().as_ref());
-            let known = view.git_status_cwd().and_then(|cwd| {
+            let cwd = view.git_status_cwd();
+            let known = cwd.and_then(|cwd| {
                 cx.try_global::<GitStatusCache>()?
                     .known_repo_for(view.host_id(), cwd)
             });
-            auto_key(host.as_deref(), known)
+            auto_key(host.as_deref(), known, cwd, grouping)
         });
         if let Some(key) = resolved {
             *tab.auto_group.borrow_mut() = key;
@@ -2766,7 +2770,7 @@ impl Tty7App {
     /// auto group, or `None` for Ungrouped (or for the flat list below the
     /// pinned groups, with auto grouping off).
     pub(crate) fn sidebar_group_keys(&self, cx: &gpui::App) -> Vec<Option<GroupKey>> {
-        let auto_grouping = cx.global::<Config>().sidebar_auto_grouping;
+        let auto_grouping = cx.global::<Config>().sidebar_auto_grouping.is_on();
         self.tabs
             .iter()
             .map(|tab| {
@@ -2848,9 +2852,10 @@ impl Tty7App {
             let home = known.clone().flatten();
             self.sidebar_groups.folder_for(Some(cwd), home.as_deref())
         });
+        let grouping = cx.global::<Config>().sidebar_auto_grouping;
         SpawnPlace {
             group: kept.or(entered),
-            auto: auto_key(None, known),
+            auto: auto_key(None, known, cwd, grouping),
         }
     }
 }
@@ -2964,7 +2969,7 @@ fn auto_header_menu(
     ));
     // A host group has no directory to open a tab in, and no way to open a
     // shell on the host that would not guess at how the others got there.
-    if let AutoKey::Repo(_) = &key {
+    if key.folder().is_some() {
         menu = menu.item(menu_item(
             L10nKey::SidebarGroupNewTab,
             app,
@@ -2985,7 +2990,7 @@ impl SpawnPlace {
     /// Seed the auto group with SSH host `host`, for a tab dialling a machine
     /// whose pane has not reported its remote context yet.
     pub(crate) fn on_host(mut self, host: Option<String>) -> Self {
-        if let Some(auto) = auto_key(host.as_deref(), None) {
+        if let Some(auto) = auto_key(host.as_deref(), None, None, SidebarAutoGrouping::default()) {
             self.auto = Some(auto);
         }
         self
@@ -3598,7 +3603,7 @@ mod fold_tests {
             plant_repo(app, 1, "/w/alpha", "/w/alpha", cx);
             plant_plain(app, 2, "/tmp", cx);
             let mut cfg = cx.global::<Config>().clone();
-            cfg.sidebar_auto_grouping = false;
+            cfg.sidebar_auto_grouping = SidebarAutoGrouping::Off;
             cx.set_global(cfg);
             cx.notify();
             work
@@ -3618,7 +3623,7 @@ mod fold_tests {
 
         app.update(&mut vcx, |_, cx| {
             let mut cfg = cx.global::<Config>().clone();
-            cfg.sidebar_auto_grouping = true;
+            cfg.sidebar_auto_grouping = SidebarAutoGrouping::Repo;
             cx.set_global(cfg);
             cx.notify();
         });
@@ -3635,6 +3640,66 @@ mod fold_tests {
                 sections.last().and_then(|s| s.name.clone()),
                 Some("Ungrouped".into()),
                 "beside an auto group, the rest is Ungrouped again"
+            );
+        });
+    }
+
+    /// "By repository or folder": a tab whose cwd is known not to be in a
+    /// repository gets a header of its own under that directory, follows
+    /// `cd` to another folder, and falls back to Ungrouped under the default
+    /// repository-only mode. Repository tabs stay under their repo home.
+    #[gpui::test]
+    fn repo_or_directory_groups_plain_tabs_by_their_cwd(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/alpha/src", "/w/alpha", cx);
+            plant_plain(app, 1, "/w/plain", cx);
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_auto_grouping = SidebarAutoGrouping::RepoOrDirectory;
+            cx.set_global(cfg);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let dir = |s: &str| Some(GroupKey::Auto(AutoKey::Dir(PathBuf::from(s))));
+        app.update(&mut vcx, |app, cx| {
+            let keys = app.sidebar_group_keys(cx);
+            assert_eq!(keys, vec![repo("/w/alpha"), dir("/w/plain")]);
+            let sections = sidebar_sections(&keys, &app.sidebar_groups);
+            assert_eq!(
+                sections.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                vec![Some("alpha".into()), Some("plain".into())]
+            );
+        });
+
+        app.update(&mut vcx, |app, cx| {
+            plant_plain(app, 1, "/w/other", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(
+                app.sidebar_group_keys(cx),
+                vec![repo("/w/alpha"), dir("/w/other")],
+                "cd to another folder moves the tab to that folder's group"
+            );
+        });
+
+        app.update(&mut vcx, |_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_auto_grouping = SidebarAutoGrouping::Repo;
+            cx.set_global(cfg);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(
+                app.sidebar_group_keys(cx),
+                vec![repo("/w/alpha"), None],
+                "repository-only mode leaves a plain folder in Ungrouped"
             );
         });
     }
@@ -3870,6 +3935,48 @@ mod fold_tests {
             assert_eq!(app.tabs[0].group.get(), Some(group.id));
             assert_eq!(app.tabs[1].group.get(), Some(group.id));
             assert_eq!(app.tabs[2].group.get(), None, "beta stays auto");
+        });
+    }
+
+    /// Pinning a plain-folder auto group keeps that directory as a pinned
+    /// folder group, with its tabs, the same as pinning a repo group.
+    #[gpui::test]
+    fn pinning_a_directory_auto_group_creates_a_folder_group(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+
+        app.update(&mut vcx, |app, cx| {
+            plant_plain(app, 0, "/w/plain", cx);
+            plant_plain(app, 1, "/w/other", cx);
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_auto_grouping = SidebarAutoGrouping::RepoOrDirectory;
+            cx.set_global(cfg);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            app.pin_auto_group(AutoKey::Dir(PathBuf::from("/w/plain")), cx);
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            let group = app
+                .sidebar_groups
+                .pinned
+                .iter()
+                .find(|g| g.folder.as_deref() == Some("/w/plain"))
+                .expect("pinned as a folder group");
+            assert_eq!(app.tabs[0].group.get(), Some(group.id));
+            assert_eq!(app.tabs[1].group.get(), None, "other folder stays auto");
+            assert!(
+                !app.sidebar_groups
+                    .auto_collapsed
+                    .contains(&AutoKey::Dir(PathBuf::from("/w/plain")))
+            );
+            assert_eq!(
+                app.sidebar_group_keys(cx)[0],
+                Some(GroupKey::Pinned(group.id))
+            );
         });
     }
 

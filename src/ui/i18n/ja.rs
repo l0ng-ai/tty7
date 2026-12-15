@@ -760,8 +760,11 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSidebarGrouping => "自動グループ化",
         L10nKey::SettingsSidebarGroupingDesc => {
-            "固定していないタブを git リポジトリごと、SSH タブをホストごとにまとめます"
+            "固定していないタブを git リポジトリごと、SSH タブをホストごとにまとめます。「リポジトリまたはフォルダごと」はリポジトリ外のタブを作業ディレクトリごとにまとめ、「フラットリスト」は自動グループ化をオフにします。"
         }
+        L10nKey::SettingsByRepo => "リポジトリごと",
+        L10nKey::SettingsByRepoOrFolder => "リポジトリまたはフォルダごと",
+        L10nKey::SettingsFlat => "フラットリスト",
         L10nKey::DocumentDock => "ターミナルの隣にドック",
         L10nKey::DocumentFill => "ウィンドウ全体",
         L10nKey::SettingsNotifications => "通知",
@@ -1151,7 +1154,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "トレイ メニューバー ステータス アイコン エージェント 通知 システム tray icon menu bar status system attention"
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
-            "タブ グループ 自動 リポジトリ git ssh ホスト 固定 未分類 サイドバー sidebar auto grouping tabs repo repository pinned pin host ungrouped"
+            "タブ グループ 自動 リポジトリ フォルダ ディレクトリ 作業ディレクトリ git ssh ホスト 固定 未分類 サイドバー sidebar auto grouping tabs repo repository folder directory cwd project pinned pin host ungrouped"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "ダブルクリック 単語 url パス 選択 セマンティック 括弧 メール smart selection double click word url path bracket email"

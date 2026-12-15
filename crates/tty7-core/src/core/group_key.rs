@@ -16,10 +16,18 @@
 //! joins it (see [`EntryWatch`]), and an empty folder group stays on screen
 //! with a row to open a tab in it. A pinned group without a folder is a plain
 //! label the user files tabs under by hand.
+//!
+//! Under [`SidebarAutoGrouping::RepoOrDirectory`], a tab whose cwd is known
+//! not to be inside a repository is filed under that working directory as an
+//! [`AutoKey::Dir`] instead of falling to Ungrouped. It moves when the tab
+//! `cd`s elsewhere, the same as a repo group does when it enters another
+//! repository.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::core::config::SidebarAutoGrouping;
 
 /// The identity of a pinned group. A name cannot be one — two groups may share
 /// a name, and a rename must not orphan every tab filed under the old one —
@@ -111,6 +119,10 @@ pub enum AutoKey {
     /// to the repo it belongs to, and a submodule to itself — so a submodule
     /// gets its own group, and a worktree sits with its main checkout.
     Repo(PathBuf),
+    /// A cwd known not to be inside a repository, under
+    /// [`SidebarAutoGrouping::RepoOrDirectory`]. A plain folder is its own
+    /// group, and `cd` to another folder moves the tab to that one.
+    Dir(PathBuf),
     /// The host an SSH pane is on, as its `user@host` target.
     ///
     /// By host and not by remote path: two machines' `/home/ubuntu` are not
@@ -125,6 +137,7 @@ pub enum AutoKey {
 #[serde(rename_all = "snake_case")]
 enum AutoKeyWire {
     Repo(String),
+    Dir(String),
     SshHost(String),
 }
 
@@ -132,6 +145,7 @@ impl From<AutoKeyWire> for AutoKey {
     fn from(w: AutoKeyWire) -> Self {
         match w {
             AutoKeyWire::Repo(p) => AutoKey::Repo(PathBuf::from(p)),
+            AutoKeyWire::Dir(p) => AutoKey::Dir(PathBuf::from(p)),
             AutoKeyWire::SshHost(h) => AutoKey::SshHost(h),
         }
     }
@@ -141,7 +155,22 @@ impl From<AutoKey> for AutoKeyWire {
     fn from(k: AutoKey) -> Self {
         match k {
             AutoKey::Repo(p) => AutoKeyWire::Repo(p.to_string_lossy().into_owned()),
+            AutoKey::Dir(p) => AutoKeyWire::Dir(p.to_string_lossy().into_owned()),
             AutoKey::SshHost(h) => AutoKeyWire::SshHost(h),
+        }
+    }
+}
+
+impl AutoKey {
+    /// The directory this group stands for: a repository home for [`Repo`],
+    /// the working directory for [`Dir`], and no folder for a host group.
+    ///
+    /// [`Repo`]: AutoKey::Repo
+    /// [`Dir`]: AutoKey::Dir
+    pub fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::Repo(p) | Self::Dir(p) => Some(p),
+            Self::SshHost(_) => None,
         }
     }
 }
@@ -284,14 +313,31 @@ pub fn pinned_folder_for(
 ///
 /// Otherwise `known` is the repo cache's three-valued answer for the tab's cwd:
 /// `Some(Some(home))` a repo, `Some(None)` a directory that is known not to be
-/// in one (Ungrouped), and `None` a probe that has not landed. That last one is
-/// no decision at all, answered as `None`, so the caller keeps whatever it had
-/// rather than bouncing the tab through Ungrouped mid-probe.
-pub fn auto_key(ssh_host: Option<&str>, known: Option<Option<PathBuf>>) -> Option<Option<AutoKey>> {
+/// in one, and `None` a probe that has not landed. That last one is no decision
+/// at all, answered as `None`, so the caller keeps whatever it had rather than
+/// bouncing the tab through Ungrouped mid-probe.
+///
+/// Under [`SidebarAutoGrouping::RepoOrDirectory`], a settled "not a repo"
+/// answer files the tab under `cwd` itself as [`AutoKey::Dir`], so a plain
+/// project folder gets a group of its own instead of landing in Ungrouped.
+/// `cwd` is ignored under every other mode, and a repo always groups by its
+/// home whichever mode is on.
+pub fn auto_key(
+    ssh_host: Option<&str>,
+    known: Option<Option<PathBuf>>,
+    cwd: Option<&Path>,
+    grouping: SidebarAutoGrouping,
+) -> Option<Option<AutoKey>> {
     if let Some(host) = ssh_host.map(str::trim).filter(|h| !h.is_empty()) {
         return Some(Some(AutoKey::SshHost(host.to_string())));
     }
-    Some(known?.map(AutoKey::Repo))
+    Some(match known? {
+        Some(home) => Some(AutoKey::Repo(home)),
+        None if grouping == SidebarAutoGrouping::RepoOrDirectory => {
+            cwd.map(|dir| AutoKey::Dir(dir.to_path_buf()))
+        }
+        None => None,
+    })
 }
 
 /// Where a tab is drawn, given the pinned group it names (if any), the auto
@@ -383,23 +429,23 @@ pub fn pinned_names(pinned: &[PinnedGroup]) -> Vec<String> {
 
 /// What each auto group's header reads, in `keys` order.
 ///
-/// Only repo roots go through [`group_names`]. They are paths, so two of them
-/// can perfectly well end in the same component and need lengthening until
-/// they differ. A host group reads its `user@host` target as it is.
+/// Only folder groups go through [`group_names`]. They are paths, so two of
+/// them can perfectly well end in the same component and need lengthening
+/// until they differ. A host group reads its `user@host` target as it is.
 pub fn auto_names(keys: &[&AutoKey]) -> Vec<String> {
     let roots: Vec<&PathBuf> = keys
         .iter()
         .filter_map(|k| match k {
-            AutoKey::Repo(p) => Some(p),
+            AutoKey::Repo(p) | AutoKey::Dir(p) => Some(p),
             AutoKey::SshHost(_) => None,
         })
         .collect();
     let mut disambiguated = group_names(&roots).into_iter();
     keys.iter()
         .map(|k| match k {
-            AutoKey::Repo(_) => disambiguated
+            AutoKey::Repo(_) | AutoKey::Dir(_) => disambiguated
                 .next()
-                .expect("group_names answers one name per root"),
+                .expect("group_names answers one name per folder"),
             AutoKey::SshHost(host) => host.clone(),
         })
         .collect()
@@ -585,8 +631,18 @@ mod tests {
     /// The same remote path on two machines is two directories.
     #[test]
     fn ssh_tabs_on_two_hosts_with_one_path_land_apart() {
-        let one = auto_key(Some("ubuntu@alpha"), Some(Some(p("/home/ubuntu"))));
-        let two = auto_key(Some("ubuntu@beta"), Some(Some(p("/home/ubuntu"))));
+        let one = auto_key(
+            Some("ubuntu@alpha"),
+            Some(Some(p("/home/ubuntu"))),
+            None,
+            SidebarAutoGrouping::Repo,
+        );
+        let two = auto_key(
+            Some("ubuntu@beta"),
+            Some(Some(p("/home/ubuntu"))),
+            None,
+            SidebarAutoGrouping::Repo,
+        );
         assert_eq!(one, Some(Some(AutoKey::SshHost("ubuntu@alpha".into()))));
         assert_eq!(two, Some(Some(AutoKey::SshHost("ubuntu@beta".into()))));
         assert_ne!(one, two);
@@ -594,11 +650,88 @@ mod tests {
 
     #[test]
     fn a_probe_that_has_not_landed_is_no_decision() {
-        assert_eq!(auto_key(None, None), None);
-        assert_eq!(auto_key(None, Some(None)), Some(None), "known: no repo");
+        let repo = SidebarAutoGrouping::Repo;
+        assert_eq!(auto_key(None, None, Some(Path::new("/w/r")), repo), None);
         assert_eq!(
-            auto_key(None, Some(Some(p("/w/r")))),
+            auto_key(None, Some(None), Some(Path::new("/w/r")), repo),
+            Some(None),
+            "known: no repo"
+        );
+        assert_eq!(
+            auto_key(
+                None,
+                Some(Some(p("/w/r"))),
+                Some(Path::new("/w/r/src")),
+                repo
+            ),
             Some(Some(AutoKey::Repo(p("/w/r"))))
+        );
+    }
+
+    /// "By repository or folder" files a tab whose cwd is known not to be in a
+    /// repository under that directory, and leaves it in Ungrouped under the
+    /// default repository-only mode.
+    #[test]
+    fn a_plain_folder_groups_under_its_directory_only_in_repo_or_directory_mode() {
+        let cwd = Path::new("/w/plain/src");
+        assert_eq!(
+            auto_key(
+                None,
+                Some(None),
+                Some(cwd),
+                SidebarAutoGrouping::RepoOrDirectory
+            ),
+            Some(Some(AutoKey::Dir(p("/w/plain/src"))))
+        );
+        assert_eq!(
+            auto_key(None, Some(None), Some(cwd), SidebarAutoGrouping::Repo),
+            Some(None)
+        );
+        assert_eq!(
+            auto_key(None, Some(None), Some(cwd), SidebarAutoGrouping::Off),
+            Some(None)
+        );
+    }
+
+    /// A repository still groups by its home under "By repository or folder";
+    /// only a settled non-repository answer falls back to the directory.
+    #[test]
+    fn repo_or_directory_keeps_repository_tabs_at_their_repo_home() {
+        assert_eq!(
+            auto_key(
+                None,
+                Some(Some(p("/w/r"))),
+                Some(Path::new("/w/r/src")),
+                SidebarAutoGrouping::RepoOrDirectory
+            ),
+            Some(Some(AutoKey::Repo(p("/w/r"))))
+        );
+    }
+
+    /// An in-flight probe is no decision in either mode, and a missing cwd
+    /// cannot name a directory.
+    #[test]
+    fn repo_or_directory_waits_for_a_probe_and_needs_a_cwd() {
+        let mode = SidebarAutoGrouping::RepoOrDirectory;
+        assert_eq!(
+            auto_key(None, None, Some(Path::new("/w/plain")), mode),
+            None
+        );
+        assert_eq!(auto_key(None, Some(None), None, mode), Some(None));
+    }
+
+    /// The folder mode does not change how SSH panes group: the host is still
+    /// the only thing known about them.
+    #[test]
+    fn repo_or_directory_keeps_ssh_tabs_under_their_host() {
+        assert_eq!(
+            auto_key(
+                Some("ubuntu@alpha"),
+                Some(None),
+                Some(Path::new("/home/ubuntu")),
+                SidebarAutoGrouping::RepoOrDirectory
+            ),
+            Some(Some(AutoKey::SshHost("ubuntu@alpha".into())))
         );
     }
 
@@ -679,8 +812,10 @@ mod tests {
         groups.pinned.push(PinnedGroup::label("工作"));
         groups.auto_collapsed.push(AutoKey::SshHost("u@h".into()));
         groups.auto_collapsed.push(AutoKey::Repo(p("/w/r")));
+        groups.auto_collapsed.push(AutoKey::Dir(p("/w/plain")));
         let text = serde_json::to_string(&groups).unwrap();
         assert!(text.contains(r#"{"repo":"/w/r"}"#), "{text}");
+        assert!(text.contains(r#"{"dir":"/w/plain"}"#), "{text}");
         let back: WorkspaceGroups = serde_json::from_str(&text).unwrap();
         assert_eq!(back, groups);
     }
@@ -730,6 +865,19 @@ mod tests {
         );
         let names = group_names(&[&a, &b, &c]);
         assert_eq!(names, vec!["work/app", "fork/app", "tty7"]);
+    }
+
+    /// A repository root and a plain folder ending in the same component are
+    /// lengthened apart like any two folder groups.
+    #[test]
+    fn auto_names_disambiguate_repo_and_directory_groups_together() {
+        let repo = AutoKey::Repo(p("/home/u/work/app"));
+        let dir = AutoKey::Dir(p("/home/u/fork/app"));
+        let host = AutoKey::SshHost("u@h".into());
+        assert_eq!(
+            auto_names(&[&repo, &dir, &host]),
+            vec!["work/app", "fork/app", "u@h"]
+        );
     }
 
     #[test]
