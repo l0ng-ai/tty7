@@ -62,17 +62,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Long Markdown files preview without freezing the window** — With the
-  editor's Markdown preview on, opening a long notes file (hundreds of KB)
-  froze tty7: the preview laid out the whole document on every repaint, and
-  the window repaints whenever a terminal prints. It now draws only the part
-  on screen and takes the text only when it changes (#1328).
-
-- **Markdown preview text can be selected and copied** — The editor's rendered
-  Markdown ignored the mouse, so nothing you were reading could be copied out.
-  Drag to select, ⌘C / Ctrl+C to copy and ⌘A / Ctrl+A to select all now work
-  there, as they already did in the GitHub panel.
-
 - **Clicking a path an agent printed from another folder opens it** - A
   relative path was only looked up under the pane's directory and its
   repository, so a coding agent started in one repository and working in the
@@ -89,6 +78,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repainted after a resize, that restore (`?1004h` from ConPTY, `?2004h` from
   bash) failed the test on a correct capture and turned CI red on `main` at
   random (#1330).
+
+- **Long Markdown files preview without freezing the window** — With the
+  editor's Markdown preview on, opening a long notes file (hundreds of KB)
+  froze tty7: the preview laid out the whole document on every repaint, and
+  the window repaints whenever a terminal prints. It now draws only the part
+  on screen and takes the text only when it changes (#1328).
+
+- **Markdown preview text can be selected and copied** — The editor's rendered
+  Markdown ignored the mouse, so nothing you were reading could be copied out.
+  Drag to select, ⌘C / Ctrl+C to copy and ⌘A / Ctrl+A to select all now work
+  there, as they already did in the GitHub panel.
 
 - **The mobile keyboard key puts the keyboard away** — On the phone app, a
   second tap on the keyboard key now closes the keyboard whether it was opened

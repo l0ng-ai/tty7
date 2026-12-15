@@ -4317,10 +4317,11 @@ mod markdown_preview_gpui_tests {
     fn a_long_preview_draws_only_what_is_on_screen(cx: &mut TestAppContext) {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
-        open_md(&app, &mut vcx, long_notes());
+        let id = open_md(&app, &mut vcx, long_notes());
         draw(&mut vcx);
         app.update(&mut vcx, |app, cx| app.toggle_document_preview(cx));
         draw(&mut vcx);
+        assert!(preview_doc(&app, &mut vcx, id).is_some());
         // The fastest of a few, so a busy machine does not fail it; the
         // whole-document layout was ~175 ms a frame, the list ~4 ms.
         let fastest = (0..5)
@@ -4369,9 +4370,18 @@ mod markdown_preview_gpui_tests {
         crate::ui::i18n::set_locale("en");
         let line = "selectable preview body text ".repeat(40);
         let text: String = (0..40).map(|_| format!("{line}\n\n")).collect();
-        open_md(&app, &mut vcx, text);
+        let id = open_md(&app, &mut vcx, "old contents".into());
         draw(&mut vcx);
         app.update(&mut vcx, |app, cx| app.toggle_document_preview(cx));
+        draw(&mut vcx);
+
+        // A disk reload replaces the input without a Change event. Select
+        // the new text to check that the cached preview actually followed it.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.buffer(id).unwrap().input.update(cx, |input, cx| {
+                input.set_value(text, window, cx);
+            });
+        });
         draw(&mut vcx);
 
         let size = vcx.update(|window, _| window.viewport_size());
