@@ -5944,8 +5944,9 @@ impl TerminalView {
                         L10nKey::CompletionRemoteListingFailed,
                         &[("error", &error)],
                     ));
+                } else {
+                    view.remote_path_results(req, &line, cursor, entries, cx);
                 }
-                view.remote_path_results(req, &line, cursor, entries, cx);
                 // An empty listing closes the menu without one — the pill
                 // still has to come down.
                 cx.notify();

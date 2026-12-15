@@ -472,7 +472,6 @@ struct PathMatchSpec<'a> {
     dir_part: &'a str,
     prefix: &'a str,
     filter: PathFilter,
-    include_parent: bool,
 }
 
 fn collect_path_matches<T>(
@@ -520,7 +519,7 @@ fn collect_path_matches<T>(
         }
     }
     let mut out = if !exact.is_empty() { exact } else { folded };
-    if spec.include_parent && spec.prefix == ".." && out.len() < MAX_CANDIDATES {
+    if spec.prefix == ".." && out.len() < MAX_CANDIDATES {
         let parent = format!("{}..", spec.dir_part);
         if !out.iter().any(|(text, _)| text == &parent) {
             out.push((parent, CandidateKind::Dir));
@@ -538,9 +537,8 @@ fn collect_path_matches<T>(
 /// Builds path completion candidates from a remote directory listing.
 ///
 /// Exact-case prefix matches take precedence; if none pass the directory filter,
-/// non-empty prefixes fall back to case-insensitive matches. When `entries` is
-/// non-empty and the prefix is `".."`, a parent `".."` directory candidate is
-/// synthesized. Results are capped at `MAX_CANDIDATES` and sorted by closeness.
+/// non-empty prefixes fall back to case-insensitive matches. A successful
+/// listing has a parent candidate even when the directory itself is empty.
 pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) -> Vec<Candidate> {
     let spec = PathMatchSpec {
         dir_part: &req.dir_part,
@@ -550,7 +548,6 @@ pub fn remote_path_candidates(req: &RemotePathRequest, entries: &[RemoteEntry]) 
         } else {
             PathFilter::All
         },
-        include_parent: !entries.is_empty(),
     };
     collect_path_matches(
         entries,
@@ -583,7 +580,13 @@ fn complete_path(
     // Candidates are emitted unquoted and quoted at insertion time. Undo the
     // corresponding quoting for lookup, so a second Tab after inserting
     // `'My Documents'/` still enters the real directory.
+    let expand_home = home == HomeExpansion::Local && word.starts_with('~');
     let word = unquote_word(word, quoting);
+    // Unquoting may reveal a tilde even when the raw word starts with
+    // a quote or escape. Never resolve that against the local home.
+    if !expand_home && word.starts_with("~/") {
+        return Vec::new();
+    }
     let (dir_part, prefix) = match word.rfind(std::path::is_separator) {
         Some(i) => (&word[..=i], &word[i + 1..]),
         None => ("", word.as_str()),
@@ -597,7 +600,6 @@ fn complete_path(
         dir_part,
         prefix,
         filter,
-        include_parent: true,
     };
     collect_path_matches(
         rd.flatten(),
@@ -906,21 +908,28 @@ impl CompletionSession {
         });
     }
 
+    fn matching_indices(&self, word: &str) -> Vec<usize> {
+        let exact: Vec<_> = (0..self.all.len())
+            .filter(|&i| self.all[i].text.starts_with(word))
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        (0..self.all.len())
+            .filter(|&i| {
+                let c = &self.all[i];
+                matches!(c.kind, CandidateKind::File | CandidateKind::Dir)
+                    && starts_with_ignore_case(&c.text, word)
+            })
+            .collect()
+    }
+
     pub(super) fn refilter(&mut self, word: &str) -> bool {
         if !starts_with_ignore_case(word, self.open_word.as_str()) {
             return false;
         }
         let selected_all = self.index.and_then(|i| self.filtered.get(i)).copied();
-        let exact: Vec<usize> = (0..self.all.len())
-            .filter(|&i| self.all[i].text.starts_with(word))
-            .collect();
-        self.filtered = if !exact.is_empty() {
-            exact
-        } else {
-            (0..self.all.len())
-                .filter(|&i| starts_with_ignore_case(&self.all[i].text, word))
-                .collect()
-        };
+        self.filtered = self.matching_indices(word);
         if self.filtered.is_empty() {
             return false;
         }
@@ -943,9 +952,7 @@ impl CompletionSession {
         self.all.extend(fresh);
         sort_candidates_by_closeness(&mut self.all);
 
-        self.filtered = (0..self.all.len())
-            .filter(|&i| self.all[i].text.starts_with(live_word))
-            .collect();
+        self.filtered = self.matching_indices(live_word);
         self.index = if self.filtered.is_empty() {
             None
         } else {
@@ -1778,10 +1785,7 @@ mod tests {
         assert_eq!(parent_got[0].text, "..");
         assert!(parent_got[0].is_dir());
 
-        assert!(
-            remote_path_candidates(&parent_req, &[]).is_empty(),
-            "empty entries (e.g. failed SFTP listing) must not synthesize .."
-        );
+        assert_eq!(remote_path_candidates(&parent_req, &[]), parent_got);
     }
 
     #[test]
@@ -1812,6 +1816,26 @@ mod tests {
         assert!(no_lcp.refilter("readm"));
         assert_eq!(no_lcp.filtered.len(), 1);
         assert_eq!(no_lcp.selected().unwrap().text, "README.md");
+    }
+
+    #[test]
+    fn generator_results_keep_folded_paths_but_flags_remain_case_sensitive() {
+        let mut s = CompletionSession::new(
+            4,
+            "read".into(),
+            vec![cand("README.md", CandidateKind::File, 4, 8)],
+            1,
+        );
+        s.merge(vec![cand("ReadOnly", CandidateKind::Value, 4, 8)], "read");
+        assert_eq!(s.filtered.len(), 1);
+        assert_eq!(s.selected().unwrap().text, "README.md");
+        let mut flags = CompletionSession::new(
+            4,
+            "-".into(),
+            vec![cand("-A", CandidateKind::Flag, 4, 5)],
+            0,
+        );
+        assert!(!flags.refilter("-a"));
     }
 
     #[test]

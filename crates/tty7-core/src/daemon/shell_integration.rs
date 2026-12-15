@@ -26,16 +26,16 @@ if [[ -o interactive ]] && [[ -z "$TTY7_SHELL_INTEGRATION" ]]; then
     __tty7_cmds_tmp="$TTY7_CONFIG_DIR/.shell-commands-zsh.$$"
     typeset -a __tty7_cmds
     __tty7_cmds=()
-    for __c in "${(k)aliases[@]}" "${(k)functions[@]}"; do
-      [[ -n "$__c" && "$__c" != _* && "$__c" != *[[:space:]]* ]] && __tty7_cmds+=("$__c")
+    for __tty7_cmd_name in "${(k)aliases[@]}" "${(k)functions[@]}"; do
+      [[ -n "$__tty7_cmd_name" && "$__tty7_cmd_name" != _* && "$__tty7_cmd_name" != *[[:space:]]* ]] && __tty7_cmds+=("$__tty7_cmd_name")
     done
-    if (( ${#__tty7_cmds} )) && builtin printf '%s\n' "${__tty7_cmds[@]}" > "$__tty7_cmds_tmp" 2>/dev/null; then
+    if builtin printf '%s\n' "${__tty7_cmds[@]}" > "$__tty7_cmds_tmp" 2>/dev/null; then
       command mv -f "$__tty7_cmds_tmp" "$TTY7_CONFIG_DIR/shell-commands-zsh" 2>/dev/null \
         || command rm -f "$__tty7_cmds_tmp" 2>/dev/null
     else
       command rm -f "$__tty7_cmds_tmp" 2>/dev/null
     fi
-    unset __tty7_cmds_tmp __tty7_cmds __c
+    unset __tty7_cmds_tmp __tty7_cmds __tty7_cmd_name
   fi
 
   # Per-pane history, when the app asked for it. This runs after the user's
@@ -258,17 +258,17 @@ if [[ $- == *i* ]] && [[ -z "$TTY7_SHELL_INTEGRATION" ]]; then
   # can offer them without handing off.
   if [[ -n "$TTY7_CONFIG_DIR" && -d "$TTY7_CONFIG_DIR" ]]; then
     __tty7_cmds_tmp="$TTY7_CONFIG_DIR/.shell-commands-bash.$$"
-    if builtin compgen -a -A function 2>/dev/null | while IFS= read -r __c; do
-      if [[ -n "$__c" && "$__c" != _* && "$__c" != *[[:space:]]* ]]; then
-        builtin printf '%s\n' "$__c"
+    if { builtin compgen -a -A function 2>/dev/null || :; } | while IFS= read -r __tty7_cmd_name; do
+      if [[ -n "$__tty7_cmd_name" && "$__tty7_cmd_name" != _* && "$__tty7_cmd_name" != *[[:space:]]* ]]; then
+        builtin printf '%s\n' "$__tty7_cmd_name"
       fi
-    done > "$__tty7_cmds_tmp" 2>/dev/null && [[ -s "$__tty7_cmds_tmp" ]]; then
+    done > "$__tty7_cmds_tmp" 2>/dev/null; then
       command mv -f "$__tty7_cmds_tmp" "$TTY7_CONFIG_DIR/shell-commands-bash" 2>/dev/null \
         || command rm -f "$__tty7_cmds_tmp" 2>/dev/null
     else
       command rm -f "$__tty7_cmds_tmp" 2>/dev/null
     fi
-    unset __tty7_cmds_tmp __c
+    unset __tty7_cmds_tmp __tty7_cmd_name
   fi
 
   # Per-pane history — see the zsh block for why this can only be done here,
@@ -3975,6 +3975,23 @@ mod tests {
             assert!(
                 !lines.contains(&"_hidden_bash"),
                 "underscore helper must be excluded: {lines:?}"
+            );
+
+            // An empty export must retire the previous shell's aliases.
+            std::fs::write(&rc, format!("set -o pipefail\n{BASH_INTEGRATION}")).unwrap();
+            let empty = std::process::Command::new(&bash)
+                .args(["--rcfile", rc.to_str().unwrap(), "-i", "-c", "true"])
+                .env("TTY7_CONFIG_DIR", dir.path())
+                .env_remove("TTY7_SHELL_INTEGRATION")
+                .output()
+                .unwrap();
+            assert!(empty.status.success());
+            let refreshed =
+                std::fs::read_to_string(dir.path().join("shell-commands-bash")).unwrap();
+            assert!(
+                !refreshed
+                    .lines()
+                    .any(|name| name == "ll" || name == "my_bash_fn")
             );
 
             // Regression: when the last symbol from `compgen -a -A function` starts

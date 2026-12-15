@@ -39,6 +39,11 @@ build up first, and it carries across sessions and reboots.
   <img src="/images/prompt-completion.webp" alt="Explained tab completion" />
 </Frame>
 
+Path completion tries the typed case first. If nothing matches, it also
+looks for names that differ in case, so `cat readme` can find `README.md`.
+For local zsh and Bash panes, tty7 reads alias and function names from the
+most recent shell of that type to start with shell integration enabled.
+
 When tty7 has no matching candidates, the prompt stays in tty7's native editor
 so syntax highlighting and line editing are preserved. To hand <kbd>⇥</kbd> back
 to your shell's own completion, turn off **Settings → Terminal → Prompt &
