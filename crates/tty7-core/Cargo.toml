@@ -12,6 +12,7 @@ publish = false
 # `tty7-server` is), so nothing windowing-, rendering- or GUI-shaped belongs in
 # these dependencies.
 [dependencies]
+alacritty_terminal.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde = { workspace = true }

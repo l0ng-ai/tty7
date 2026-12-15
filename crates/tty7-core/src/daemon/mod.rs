@@ -1,5 +1,7 @@
 pub mod control;
 pub mod duplex;
+pub(crate) mod graphics_replay;
+mod graphics_shadow;
 /// Upgrading the daemon in place, keeping the ptys and the shells on them.
 ///
 /// Unix only, and not for want of trying: `execve` is what makes it possible,
