@@ -82,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first match. The folder it was found under becomes an extra root for that
   pane, so the agent's later paths underline without a search.
 
+- **Phone access works with the Linux tarball** — When `tty7-server` cannot
+  find `tty7-gateway` beside it or on PATH, it now starts the bundled
+  `tty7-app --mobile-gateway` so you can turn on Allow phone access (#1354).
+
 - **The CLI resize e2e no longer fails on a correct capture** -
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell
