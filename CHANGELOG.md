@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **"By repository or folder" auto grouping is back** — Settings → General →
+  Auto grouping now offers **By repository** (the default), **By repository or
+  folder**, and **Flat list** again, as `sidebar_auto_grouping:
+  "repo-or-directory"`. Under the new choice, a tab whose working directory is
+  known not to be in a git repository is filed under that directory instead of
+  collecting in Ungrouped, and `cd` into another folder moves it. Repository
+  tabs still group by their repository home, SSH tabs still group by host, and
+  pinned folder and label groups are unaffected. `true` and `false` keep their
+  old meanings, so existing configs need no edit.
+
 - **Refresh in the Files header** — The Files tab's heading has a Refresh
   button, like the SFTP browser's, that re-reads every folder the tree is
   showing (#1244).
