@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Sidebar groups can be drawn as cards** — Settings → General → Tabs →
+  **Group style** → **Cards** puts each sidebar group (pinned, by repo, and
+  Ungrouped when it has a heading) in a card of its own, with the window's
+  fill and a hairline outline, so where one group ends and the next begins
+  no longer has to be read off the gap between them. **Plain**, the default,
+  leaves the rail as it was (#1370, see #1168).
+
 - **Refresh in the Files header** — The Files tab's heading has a Refresh
   button, like the SFTP browser's, that re-reads every folder the tree is
   showing (#1244).

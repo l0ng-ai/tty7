@@ -297,6 +297,11 @@ pub struct Config {
     /// either way.
     #[serde(default = "default_true")]
     pub sidebar_auto_grouping: bool,
+    /// How the left sidebar draws a group of tabs. `Plain` is the rail as it
+    /// has always been, a header over its rows. `Cards` sets each group on
+    /// a filled card of its own. Only the left tab bar reads it.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub sidebar_group_style: SidebarGroupStyle,
     #[serde(default, deserialize_with = "de_lenient")]
     pub notify_on_command_finish: NotifyMode,
     pub check_for_updates: bool,
@@ -624,6 +629,14 @@ pub enum TabBarPosition {
     Left,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidebarGroupStyle {
+    #[default]
+    Plain,
+    Cards,
+}
+
 /// Native window backdrop material for the Windows GUI. Other platforms retain
 /// the value for config synchronization but do not use it for rendering.
 /// `Auto` keeps the legacy behavior where theme blur decides between blurred
@@ -841,6 +854,7 @@ impl Default for Config {
             editor_lsp: true,
             editor_git_gutter: true,
             sidebar_auto_grouping: true,
+            sidebar_group_style: SidebarGroupStyle::Plain,
             notify_on_command_finish: NotifyMode::Unfocused,
             check_for_updates: true,
             mobile_access: false,
@@ -1933,6 +1947,28 @@ mod tests {
         let json = serde_json::to_string(&off).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.sidebar_auto_grouping, "persisted");
+    }
+
+    #[test]
+    fn sidebar_group_style_defaults_plain_round_trips_and_is_lenient() {
+        assert_eq!(
+            Config::default().sidebar_group_style,
+            SidebarGroupStyle::Plain
+        );
+        let cards: Config = serde_json::from_str(r#"{"sidebar_group_style":"cards"}"#).unwrap();
+        assert_eq!(cards.sidebar_group_style, SidebarGroupStyle::Cards);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cards).unwrap()).unwrap();
+        assert_eq!(
+            back.sidebar_group_style,
+            SidebarGroupStyle::Cards,
+            "persisted"
+        );
+        let junk: Config = serde_json::from_str(r#"{"sidebar_group_style":"boxes"}"#).unwrap();
+        assert_eq!(
+            junk.sidebar_group_style,
+            SidebarGroupStyle::Plain,
+            "unknown falls back"
+        );
     }
 
     #[test]

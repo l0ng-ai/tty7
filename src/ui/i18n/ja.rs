@@ -762,6 +762,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSidebarGroupingDesc => {
             "固定していないタブを git リポジトリごと、SSH タブをホストごとにまとめます"
         }
+        L10nKey::SettingsSidebarGroupStyle => "グループのスタイル",
+        L10nKey::SettingsSidebarGroupStyleDesc => {
+            "サイドバーの各グループをカードとして描画し、グループの切れ目をひと目で分かりやすくします"
+        }
+        L10nKey::SettingsSidebarGroupStylePlain => "標準",
+        L10nKey::SettingsSidebarGroupStyleCards => "カード",
         L10nKey::DocumentDock => "ターミナルの隣にドック",
         L10nKey::DocumentFill => "ウィンドウ全体",
         L10nKey::SettingsNotifications => "通知",
@@ -1152,6 +1158,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
             "タブ グループ 自動 リポジトリ git ssh ホスト 固定 未分類 サイドバー sidebar auto grouping tabs repo repository pinned pin host ungrouped"
+        }
+        L10nKey::SettingsSearchSidebarGroupStyleKeywords => {
+            "グループ スタイル カード 枠 境界 サイドバー group style cards boxes border sidebar groups"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "ダブルクリック 単語 url パス 選択 セマンティック 括弧 メール smart selection double click word url path bracket email"

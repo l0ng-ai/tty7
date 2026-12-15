@@ -808,6 +808,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSidebarGroupingDesc => {
             "Группировать незакреплённые вкладки по репозиторию Git, SSH-вкладки по хосту."
         }
+        L10nKey::SettingsSidebarGroupStyle => "Стиль групп",
+        L10nKey::SettingsSidebarGroupStyleDesc => {
+            "Рисовать каждую группу боковой панели карточкой, чтобы было легко видеть, где одна заканчивается и начинается следующая."
+        }
+        L10nKey::SettingsSidebarGroupStylePlain => "Простой",
+        L10nKey::SettingsSidebarGroupStyleCards => "Карточки",
         L10nKey::DocumentDock => "Рядом с терминалом",
         L10nKey::DocumentFill => "На всё окно",
         L10nKey::SettingsNotifications => "Уведомления",
@@ -1204,6 +1210,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
             "вкладки группы автоматически репозиторий хост закрепить разгруппировать заголовок боковая панель папка tabs group grouping auto repo repository git ssh host pinned pin ungrouped header sidebar flat folder"
+        }
+        L10nKey::SettingsSearchSidebarGroupStyleKeywords => {
+            "стиль группы карточки рамка граница боковая панель group style cards boxes border sidebar groups"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "двойной щелчок слово путь выделение скобки почта double click word url path select semantic bracket email"

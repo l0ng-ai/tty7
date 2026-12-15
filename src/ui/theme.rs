@@ -518,6 +518,21 @@ pub(crate) fn rail_surface_color(cx: &App) -> Hsla {
     translucent_surface(base, cx)
 }
 
+/// The fill of a sidebar group card: the window fill seen through the rail's
+/// 3 % tint, so the card steps from the rail toward the window and never
+/// toward the foreground. It follows the same translucency rule as
+/// [`rail_surface_color`].
+pub(crate) fn rail_card_fill(cx: &App) -> Hsla {
+    let base: Hsla = rgb(cx.global::<presets::Surfaces>().sidebar.base).into();
+    translucent_surface(base, cx)
+}
+
+/// The outline of a sidebar group card. `border` is the token whose doc
+/// already names "card".
+pub(crate) fn rail_card_border(cx: &App) -> Hsla {
+    cx.theme().border
+}
+
 fn translucent_surface(base: Hsla, cx: &App) -> Hsla {
     let translucent = cx
         .try_global::<presets::ActiveBackground>()
@@ -1147,6 +1162,47 @@ mod tests {
 
             cx.global_mut::<Config>().theme_follow_system = false;
             assert_eq!(effective_preset_id(cx), Config::default().theme_preset);
+        });
+    }
+
+    #[gpui::test]
+    fn the_group_card_follows_the_rails_translucency(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Config(crate::core::config::CoreConfig::default()));
+            let theme = presets::by_id(cx, &effective_preset_id(cx));
+            let surfaces = theme.surfaces();
+            let base: Hsla = rgb(surfaces.sidebar.base).into();
+            cx.set_global(surfaces);
+
+            let background = |opacity| presets::ActiveBackground {
+                fill: theme.background.clone(),
+                opacity,
+                image: theme.image.clone(),
+            };
+            cx.set_global(background(None));
+            assert_eq!(rail_card_fill(cx), base);
+
+            // The material path is Windows-only because `material_active` is,
+            // so off Windows a translucent window still paints the card opaque.
+            cx.set_global(background(Some(0.5)));
+            #[cfg(not(target_os = "windows"))]
+            assert_eq!(rail_card_fill(cx), base);
+            #[cfg(target_os = "windows")]
+            {
+                let backdrop = crate::core::config::WindowBackdrop::Acrylic;
+                cx.global_mut::<Config>().window_backdrop = backdrop;
+                // Acrylic needs build 17763; below it the window falls back
+                // to plain translucency and the card stays opaque.
+                let blur = cx.global::<Config>().window_blur.unwrap_or(theme.blur);
+                if material_active(backdrop, blur) {
+                    assert!(rail_card_fill(cx).a < 1.0);
+                } else {
+                    assert_eq!(rail_card_fill(cx), base);
+                }
+            }
+
+            // Wherever it runs, the card follows the rail's rule.
+            assert_eq!(rail_card_fill(cx).a < 1.0, rail_surface_color(cx).a < 1.0);
         });
     }
 
