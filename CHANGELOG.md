@@ -62,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The update check no longer fails on a shared rate limit** - Checking for
+  updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
+  hour per IP address, shared by every machine and tool behind one router.
+  Once anything else on the network spent them, Settings showed "GitHub API
+  rate limit exceeded" and no update arrived. The check now signs in with the
+  same token the GitHub panel uses (`GH_TOKEN`, `GITHUB_TOKEN`, then
+  `gh auth token`), which carries the user's own 5,000-an-hour quota. Without
+  a token, or with one GitHub rejects, it asks anonymously as before. The
+  token goes only to `api.github.com`, never to the release-asset download.
+
 - **Clicking a path an agent printed from another folder opens it** - A
   relative path was only looked up under the pane's directory and its
   repository, so a coding agent started in one repository and working in the
