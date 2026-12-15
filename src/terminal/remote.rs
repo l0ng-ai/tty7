@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -101,6 +101,7 @@ struct ReaderSignals {
     child_exited: Arc<AtomicBool>,
     zle_reading: Arc<AtomicBool>,
     shell_vi_mode: Arc<AtomicBool>,
+    prompt_start_seq: Arc<AtomicU64>,
     running_command: Arc<Mutex<String>>,
     auth: Arc<Mutex<VecDeque<(u64, AuthPromptKind)>>>,
     phase: Arc<Mutex<Option<SshPhase>>>,
@@ -605,6 +606,7 @@ pub struct RemoteTerminal {
     child_exited: Arc<AtomicBool>,
     zle_reading: Arc<AtomicBool>,
     shell_vi_mode: Arc<AtomicBool>,
+    prompt_start_seq: Arc<AtomicU64>,
     /// The line the shell said it is running, from the OSC 133;C mark, still
     /// percent-escaped as the integration sent it. Empty while at a prompt.
     ///
@@ -978,6 +980,7 @@ impl RemoteTerminal {
                 child_exited: self.child_exited.clone(),
                 zle_reading: self.zle_reading.clone(),
                 shell_vi_mode: self.shell_vi_mode.clone(),
+                prompt_start_seq: self.prompt_start_seq.clone(),
                 running_command: self.running_command.clone(),
                 auth: self.auth_prompts.clone(),
                 phase: self.ssh_phase.clone(),
@@ -1082,6 +1085,7 @@ impl RemoteTerminal {
         let child_exited = Arc::new(AtomicBool::new(false));
         let zle_reading = Arc::new(AtomicBool::new(false));
         let shell_vi_mode = Arc::new(AtomicBool::new(false));
+        let prompt_start_seq = Arc::new(AtomicU64::new(0));
         let running_command: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let auth_prompts: Arc<Mutex<VecDeque<(u64, AuthPromptKind)>>> =
             Arc::new(Mutex::new(VecDeque::new()));
@@ -1112,6 +1116,7 @@ impl RemoteTerminal {
                 child_exited: child_exited.clone(),
                 zle_reading: zle_reading.clone(),
                 shell_vi_mode: shell_vi_mode.clone(),
+                prompt_start_seq: prompt_start_seq.clone(),
                 running_command: running_command.clone(),
                 auth: auth_prompts.clone(),
                 phase: ssh_phase.clone(),
@@ -1148,6 +1153,7 @@ impl RemoteTerminal {
             child_exited,
             zle_reading,
             shell_vi_mode,
+            prompt_start_seq,
             running_command,
             auth_prompts,
             ssh_phase,
@@ -1232,6 +1238,7 @@ impl RemoteTerminal {
                     child_exited,
                     zle_reading,
                     shell_vi_mode,
+                    prompt_start_seq,
                     running_command,
                     auth,
                     phase,
@@ -1398,6 +1405,10 @@ impl RemoteTerminal {
                                 zle_tok.feed(&out_batch, |payload| {
                                     if let Some(mark) = payload.strip_prefix(b"133;") {
                                         match mark.first() {
+                                            Some(b'A') => {
+                                                prompt_start_seq.fetch_add(1, Ordering::Relaxed);
+                                                zle_reading.store(false, Ordering::Relaxed);
+                                            }
                                             Some(b'B') => {
                                                 zle_reading.store(true, Ordering::Relaxed);
                                                 // Back at a prompt: whatever
@@ -2154,6 +2165,11 @@ impl RemoteTerminal {
 
     pub fn shell_vi_mode(&self) -> bool {
         self.shell_vi_mode.load(Ordering::Relaxed)
+    }
+
+    /// Count of live `OSC 133;A` prompt-start marks observed on this pane.
+    pub fn prompt_start_seq(&self) -> u64 {
+        self.prompt_start_seq.load(Ordering::Relaxed)
     }
 
     /// The line the shell reported running, still percent-escaped. Empty at a
@@ -7439,6 +7455,48 @@ mod tests {
             .unwrap();
         daemon_side.flush().unwrap();
         assert!(poll(""), "an unnamed command start does not inherit a name");
+    }
+
+    #[test]
+    fn prompt_start_seq_counts_live_osc_133_a_marks_only() {
+        crate::core::config::pin_test_config_dir();
+        let (client_side, mut daemon_side) = UnixStream::pair().unwrap();
+        let term = RemoteTerminal::from_stream(client_side, TermSize::new(80, 24)).unwrap();
+        let poll = |want: u64| {
+            for _ in 0..200 {
+                if term.prompt_start_seq() == want {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        };
+        assert_eq!(term.prompt_start_seq(), 0);
+
+        // Snapshot replay must not advance the live counter.
+        DaemonMsg::Snapshot(b"\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        // Live non-A marks must not advance it either.
+        DaemonMsg::Output(b"\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        // A single live A mark advances it by 1.
+        DaemonMsg::Output(b"\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        daemon_side.flush().unwrap();
+        assert!(
+            poll(1),
+            "expected prompt_start_seq=1 after one live 133;A, got {}",
+            term.prompt_start_seq()
+        );
+
+        DaemonMsg::Output(b"\x1b]133;A\x07".to_vec())
+            .encode(&mut daemon_side)
+            .unwrap();
+        daemon_side.flush().unwrap();
+        assert!(poll(2), "second live 133;A should increment to 2");
     }
 
     #[test]

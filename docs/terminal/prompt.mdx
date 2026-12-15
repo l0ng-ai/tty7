@@ -28,7 +28,7 @@ build up first, and it carries across sessions and reboots.
 
 <kbd>⇥</kbd> opens a completion menu that knows what it is offering:
 
-- **Commands** from your PATH and your shell's builtins
+- **Commands** from your PATH, your shell's builtins, and your zsh/bash aliases and functions
 - **Files and directories**, with `cd`, `pushd`, `popd`, and `rmdir` offering
   directories only
 - **Flags and subcommands** with their descriptions, for about 100 common
@@ -39,11 +39,15 @@ build up first, and it carries across sessions and reboots.
   <img src="/images/prompt-completion.webp" alt="Explained tab completion" />
 </Frame>
 
-When tty7 has nothing useful to offer, the <kbd>⇥</kbd> falls through to your
-shell's own completion, so a carefully configured zsh setup is not lost.
+Path completion tries the typed case first. If nothing matches, it also
+looks for names that differ in case, so `cat readme` can find `README.md`.
+For local zsh and Bash panes, tty7 reads alias and function names from the
+most recent shell of that type to start with shell integration enabled.
 
-To hand <kbd>⇥</kbd> back to the shell entirely, turn off **Settings → Terminal →
-Prompt & command history → Tab completion** (`tab_completion` in `config.json`).
+When tty7 has no matching candidates, the prompt stays in tty7's native editor
+so syntax highlighting and line editing are preserved. To hand <kbd>⇥</kbd> back
+to your shell's own completion, turn off **Settings → Terminal → Prompt &
+command history → Tab completion** (`tab_completion` in `config.json`).
 
 ## Syntax highlighting
 
