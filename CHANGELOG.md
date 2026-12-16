@@ -62,6 +62,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **⌘C copies in Claude Code's fullscreen mode** — A full-screen program
+  that keeps its own selection, like Claude Code's fullscreen renderer, binds
+  copy to ⌘C, but tty7 never told it Cmd was held, so with nothing selected
+  in tty7 the key did nothing. When the program has turned on the kitty
+  keyboard protocol, ⌘C with nothing selected now reaches it as Super+C, the
+  way kitty, Ghostty and WezTerm send it. Copying a tty7 selection is
+  unchanged, and no other ⌘ shortcut changes (#1376).
+
 - **The update check no longer fails on a shared rate limit** - Checking for
   updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
   hour per IP address, shared by every machine and tool behind one router.

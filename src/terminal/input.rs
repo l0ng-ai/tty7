@@ -198,6 +198,28 @@ fn encode_kitty(ks: &gpui::Keystroke, kitty: KeyFlags) -> Option<Vec<u8>> {
     None
 }
 
+/// The kitty protocol's Super bit. xterm has no Cmd, but the kitty table
+/// does: an app that negotiated the protocol can be told Cmd was held.
+const KITTY_SUPER: u32 = 8;
+
+/// Cmd+C that the view handed back to the foreground app because nothing is
+/// selected in the pane, as kitty, Ghostty and WezTerm send it:
+/// `CSI <code>;<mods> u` with the Super bit set. A TUI that owns its own
+/// selection, such as Claude Code's fullscreen mode, binds copy to Cmd+C and
+/// can only see it this way.
+///
+/// `None` without the protocol, since xterm has no way to say Cmd, and for
+/// anything but a text key. [`keystroke_to_bytes`] never encodes the platform
+/// modifier, so no other Cmd chord gains a Super report: ⌃⌘F and ⌃⌘Space
+/// still send nothing and reach the menu.
+pub(super) fn cmd_fallthrough_to_bytes(ks: &gpui::Keystroke, flags: KeyFlags) -> Option<Vec<u8>> {
+    if !flags.kitty_active() {
+        return None;
+    }
+    let code = text_key_code(ks)?;
+    Some(csi_u(code, xterm_mods(&ks.modifiers) + KITTY_SUPER, None))
+}
+
 fn csi_u(code: u32, mods: u32, text: Option<&[u32]>) -> Vec<u8> {
     let mut s = format!("\x1b[{code}");
     match text {
@@ -570,8 +592,8 @@ impl InputHandler for TerminalInputHandler {
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyFlags, defer_to_ime, keystroke_to_bytes, meta_chord_bypasses_ime,
-        reshape_option_keystroke, tab_bytes,
+        KeyFlags, cmd_fallthrough_to_bytes, defer_to_ime, keystroke_to_bytes,
+        meta_chord_bypasses_ime, reshape_option_keystroke, tab_bytes,
     };
     use alacritty_terminal::term::TermMode;
     use gpui::{Keystroke, Modifiers};
@@ -1207,6 +1229,49 @@ mod tests {
         }
     }
 
+    /// kitty, Ghostty and WezTerm report Cmd as the protocol's Super bit (8),
+    /// so an app that negotiated the protocol can bind Cmd+C. With Cmd held
+    /// macOS hands over no `key_char`, and a Super chord carries no text even
+    /// when the app asked for associated text. Without the protocol Cmd has
+    /// no encoding and the chord stays silent.
+    #[test]
+    fn a_cmd_fallthrough_reaches_a_kitty_app_as_super() {
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        let full = KeyFlags {
+            disambiguate: true,
+            report_all_keys: true,
+            report_text: true,
+            ..Default::default()
+        };
+        for flags in [kitty(), full] {
+            assert_eq!(
+                cmd_fallthrough_to_bytes(&ks(cmd, "c", None), flags),
+                Some(b"\x1b[99;9u".to_vec())
+            );
+            assert_eq!(
+                cmd_fallthrough_to_bytes(&ks(cmd_shift, "c", None), flags),
+                Some(b"\x1b[99;10u".to_vec())
+            );
+        }
+        // Even when the key carries text, a Super chord reports none.
+        assert_eq!(
+            cmd_fallthrough_to_bytes(&ks(cmd, "c", Some("c")), full),
+            Some(b"\x1b[99;9u".to_vec())
+        );
+        assert_eq!(
+            cmd_fallthrough_to_bytes(&ks(cmd, "c", None), KeyFlags::default()),
+            None
+        );
+    }
+
     #[test]
     fn kitty_disambiguates_special_keys_and_ctrl_i_vs_tab() {
         let none = Modifiers::default();
@@ -1613,6 +1678,9 @@ mod tests {
         );
     }
 
+    /// The general encoder never says Cmd, kitty or not: a Cmd chord reaches
+    /// the PTY only through `cmd_fallthrough_to_bytes`, which the view calls
+    /// for the chords it chose to hand back.
     #[test]
     fn kitty_never_encodes_cmd_chords() {
         let cmd = Modifiers {

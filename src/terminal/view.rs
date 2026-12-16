@@ -2801,6 +2801,12 @@ impl TerminalView {
             return;
         }
 
+        // Cmd+C with nothing selected goes to the foreground app, which can
+        // only be told about Cmd through the kitty protocol. Cmd+X is left
+        // out: it falls through even over a terminal selection, which sending
+        // it would clear. No other Cmd chord gains a Super report, so ⌃⌘F and
+        // ⌃⌘Space still send nothing and reach the menu.
+        let mut cmd_c_fell_through = false;
         if m.platform && !m.control && !m.alt {
             match self.handle_cmd_shortcut(ks, window, cx) {
                 CmdKey::Consumed => {
@@ -2808,7 +2814,7 @@ impl TerminalView {
                     return;
                 }
                 CmdKey::Bubble => return,
-                CmdKey::FallThrough => {}
+                CmdKey::FallThrough => cmd_c_fell_through = ks.key == "c",
             }
         }
 
@@ -2877,7 +2883,12 @@ impl TerminalView {
         }
 
         let kitty = self.key_flags();
-        if let Some(bytes) = super::input::keystroke_to_bytes(ks, kitty) {
+        let bytes = if cmd_c_fell_through {
+            super::input::cmd_fallthrough_to_bytes(ks, kitty)
+        } else {
+            super::input::keystroke_to_bytes(ks, kitty)
+        };
+        if let Some(bytes) = bytes {
             let plain = !m.control && !m.alt && !m.platform;
             let boundary = typeahead_boundary(ks.key.as_str(), m);
             let interrupt = boundary.is_some();
@@ -14481,6 +14492,85 @@ mod gpui_tests {
 
         vcx.simulate_keystrokes("ctrl-j");
         assert_eq!(next_input_until_timeout(&mut daemon), Some(b"\n".to_vec()));
+    }
+
+    /// Claude Code's fullscreen mode owns its selection and binds copy to
+    /// Cmd+C, which it can only see when the terminal reports Super. With
+    /// nothing selected in the pane, the chord reaches it as kitty spells it.
+    #[gpui::test]
+    fn cmd_c_with_nothing_selected_reaches_a_kitty_tui_with_super(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                assert!(!view.has_selection());
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;9u".to_vec())
+        );
+
+        vcx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;10u".to_vec())
+        );
+
+        // Only Cmd+C is said: ⌃⌘F and ⌃⌘Space belong to the menu, Copy Raw
+        // with nothing selected sends nothing, and Cmd+X stays silent because
+        // it falls through even over a terminal selection. The next key is
+        // the first thing the PTY sees.
+        vcx.simulate_keystrokes("cmd-x");
+        vcx.simulate_keystrokes("ctrl-cmd-f");
+        vcx.simulate_keystrokes("ctrl-cmd-space");
+        vcx.simulate_keystrokes("cmd-alt-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[97;5u".to_vec())
+        );
+    }
+
+    /// Without the kitty protocol there is no way to say Cmd, so the chord
+    /// still sends nothing: the next key is the first thing the PTY sees.
+    #[gpui::test]
+    fn cmd_c_with_nothing_selected_sends_nothing_without_kitty(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("cmd-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x01]));
     }
 
     #[gpui::test]
