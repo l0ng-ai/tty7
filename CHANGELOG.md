@@ -62,6 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
+  Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
+  selected it kept the chord, so a full-screen program that keeps its own
+  selection and binds copy to the same chord, like Claude Code's fullscreen
+  renderer, never saw it. When the program has turned on the kitty keyboard
+  protocol and nothing is selected in tty7, Ctrl+Shift+C now reaches it.
+  Without the protocol, and at a prompt tty7's editor owns, Copy keeps the
+  chord as before, since there it could only arrive as Ctrl+C (#1378).
+
 - **The update check no longer fails on a shared rate limit** - Checking for
   updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
   hour per IP address, shared by every machine and tool behind one router.
