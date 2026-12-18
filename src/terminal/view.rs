@@ -494,6 +494,7 @@ pub struct TerminalView {
     /// the flash: a burst of bells holds one steady flash instead of strobing.
     bell_epoch: u64,
     pub report_mouse: bool,
+    pub report_mouse_motion: bool,
     last_at_prompt: bool,
     last_typeahead_blocked: bool,
     running_since: Option<std::time::Instant>,
@@ -1860,6 +1861,7 @@ impl TerminalView {
             .as_ref()
             .map(crate::core::config::gpui_font_features);
         let report_mouse = config.mouse_reporting;
+        let report_mouse_motion = config.mouse_motion_reporting;
         let prompt_editor = config.prompt_editor;
         let agent_detection_armed = !terminal.reattached();
         let mut font = gpui::font(font_family);
@@ -1884,29 +1886,33 @@ impl TerminalView {
 
         let events = terminal.events.clone();
         cx.spawn(async move |this, cx| {
-            let mut batch = Vec::new();
-            while let Ok(ev) = events.recv().await {
-                batch.push(ev);
+            loop {
+                let ev = match events.recv().await {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                };
+                let mut batch = vec![ev];
                 while let Ok(ev) = events.try_recv() {
                     batch.push(ev);
                 }
-                // Output reaches the screen through `handle_event`'s
-                // `notify()`, which gpui scopes to windows currently
-                // rendering this view. A pane in a background tab must stay
-                // out of the frame loop entirely: refreshing the window
-                // directly from here pinned the visible tab at full frame
-                // rate whenever any hidden pane was producing output.
-                let res = this.update(cx, |view, cx| {
-                    let mut woke = false;
-                    for ev in batch.drain(..) {
-                        if matches!(ev, AlacEvent::Wakeup) && std::mem::replace(&mut woke, true) {
-                            continue;
+                let has_wakeup = batch.iter().any(|e| matches!(e, AlacEvent::Wakeup));
+                let has_immediate = batch
+                    .iter()
+                    .any(|e| !matches!(e, AlacEvent::Wakeup));
+                if has_immediate {
+                    let _ = this.update(cx, |view, cx| {
+                        for ev in batch.drain(..) {
+                            view.handle_event(ev, cx);
                         }
-                        view.handle_event(ev, cx);
-                    }
-                });
-                if res.is_err() {
-                    break;
+                    });
+                }
+                if has_wakeup {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.handle_event(AlacEvent::Wakeup, cx);
+                    });
                 }
             }
         })
@@ -2048,6 +2054,7 @@ impl TerminalView {
             cell_geom: None,
             ime_anchor: None,
             report_mouse,
+            report_mouse_motion,
             last_hover_cell: None,
             link_modifier_down: false,
             link_probes: Default::default(),
@@ -3705,6 +3712,7 @@ impl TerminalView {
             return;
         }
         if !self.report_mouse
+            || !self.report_mouse_motion
             || !self
                 .terminal
                 .term
