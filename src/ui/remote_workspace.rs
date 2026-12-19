@@ -1,4 +1,7 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -498,6 +501,26 @@ impl Tty7App {
             .iter()
             .flat_map(|tab| tab.pane.terminals())
             .collect()
+    }
+
+    /// [`Self::panes`] split for a relink: the panes of the most recently
+    /// used tab that has any — the one on screen, unless that is a document
+    /// — and then every other tab's, most recently used first.
+    pub(crate) fn panes_front_first(&self) -> (Vec<TerminalViewEntity>, Vec<TerminalViewEntity>) {
+        let mut front = Vec::new();
+        let mut back = Vec::new();
+        for i in self.tabs_by_mru() {
+            let Some(tab) = self.tabs.get(i) else {
+                continue;
+            };
+            let terminals = tab.pane.terminals();
+            if front.is_empty() {
+                front = terminals;
+            } else {
+                back.extend(terminals);
+            }
+        }
+        (front, back)
     }
 
     pub(crate) fn remote_status(&self, cx: &gpui::App) -> Option<RemoteStatus> {
@@ -2248,6 +2271,7 @@ fn finish_attempt(
                     cx.notify();
                 });
             }
+            let mut relinks = RelinkWaves::default();
             for (id, key) in workspaces_on(cx, host) {
                 let answer = sent.iter().find(|(sent_key, _)| *sent_key == key);
                 if let Some((_, ClaimOutcome::HeldBy(by))) = answer {
@@ -2272,7 +2296,7 @@ fn finish_attempt(
                 if restarted || reclaimed {
                     crate::ui::tree_sync::resync_window_from_tree(cx, id);
                 } else {
-                    relink_panes(cx, id);
+                    claim_relinks(cx, id, &mut relinks);
                     crate::ui::tree_sync::hydrate_window_from_tree(cx, id);
                 }
                 // Whatever a pane's retry clock said about the old link is
@@ -2280,6 +2304,9 @@ fn finish_attempt(
                 cx.default_global::<RemoteLinks>().pane_retries.remove(&id);
                 refresh_window_shells(cx, id);
             }
+            // Across every window on the machine, so one window's background
+            // tabs do not crowd out another's tab on screen.
+            dial_relinks(cx, relinks);
             RemoteLinks::mark(cx, host, |link| {
                 link.state = LinkState::Attached;
                 link.backoff.reset();
@@ -2342,62 +2369,209 @@ fn finish_attempt(
     cx.refresh_windows();
 }
 
-fn relink_panes(cx: &mut gpui::App, workspace: WorkspaceId) {
+type TerminalViewEntity = gpui::Entity<crate::terminal::view::TerminalView>;
+
+/// One pane claimed for a relink, and what dialling for it takes.
+struct PaneRelink {
+    view: TerminalViewEntity,
+    workspace: WorkspaceId,
+    route: crate::terminal::PaneRoute,
+    plan: (u64, crate::terminal::TermSize, u16, u16),
+}
+
+/// What a machine-level reconnect owes its panes, in two waves.
+///
+/// Every relink replays its pane's whole ring, and they all share the one
+/// link. Dialled at once, the pane the user is looking at gets a 1/N share
+/// and finishes with the rest — on a machine with thirty panes over a slow
+/// path, that is the whole wait. The front wave (each window's tab on screen)
+/// goes first and has the link to itself until its replays settle; the back
+/// wave follows.
+#[derive(Default)]
+struct RelinkWaves {
+    front: Vec<PaneRelink>,
+    back: Vec<PaneRelink>,
+}
+
+/// The longest the back wave waits on the front one. Long enough for a front
+/// pane's replay over a slow path; short enough that a front replay that never
+/// reports settled (a reader stuck behind a stalled link) costs the other
+/// panes a bounded delay rather than their relink.
+const FRONT_WAVE_HEAD_START: Duration = Duration::from_secs(15);
+const FRONT_WAVE_POLL: Duration = Duration::from_millis(50);
+
+/// Claims every pane of `workspace` for a relink and files it in `waves`.
+///
+/// Claimed here, before any dial, so the pump's sweep — which runs every
+/// 250 ms and sees these panes as dead until they adopt — does not fire a
+/// second `Attach` for the same pane and kick this one off the daemon's single
+/// subscriber slot. That holds for the back wave too, while it waits its turn.
+fn claim_relinks(cx: &mut gpui::App, workspace: WorkspaceId, waves: &mut RelinkWaves) {
     let route = pane_route_for(cx, workspace);
     if matches!(route, crate::terminal::PaneRoute::Local) {
         return;
     }
-    let panes = panes_of(cx, workspace);
-    if panes.is_empty() {
+    let (front, back) = panes_front_first_of(cx, workspace);
+    if front.is_empty() && back.is_empty() {
         return;
     }
-    log::info!("relinking {} pane(s) of workspace {workspace}", panes.len());
-    for view in panes {
-        // Claimed before the dial so the pump's sweep, which runs every
-        // 250 ms and sees these panes as dead until they adopt, does not fire
-        // a second `Attach` for the same pane and kick this one off the
-        // daemon's single subscriber slot.
-        let (pane_id, size, cell_w, cell_h) = view.update(cx, |view, _| {
-            view.mark_relinking();
-            view.relink_plan()
-        });
-        let opening = route.clone();
-        let adopting = route.clone();
-        cx.spawn(async move |cx| {
-            let opened = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::terminal::RemoteTerminal::open_relink(
-                        &opening, pane_id, size, cell_w, cell_h,
-                    )
-                    .map_err(|e| e.to_string())
-                })
-                .await;
-            match opened {
-                Ok((stream, buffered)) => {
-                    view.update(cx, |view, cx| {
-                        if let Err(e) =
-                            view.adopt_relink(stream, buffered, &adopting, size, cell_w, cell_h, cx)
-                        {
-                            view.relink_settled();
-                            log::warn!("pane {pane_id} re-attached but could not be adopted: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    view.update(cx, |view, _| view.relink_settled());
-                    log::warn!("could not relink pane {pane_id}: {e}");
+    log::info!(
+        "relinking {} pane(s) of workspace {workspace}, {} on screen first",
+        front.len() + back.len(),
+        front.len()
+    );
+    for (views, wave) in [(front, &mut waves.front), (back, &mut waves.back)] {
+        for view in views {
+            let plan = view.update(cx, |view, _| {
+                view.mark_relinking();
+                view.relink_plan()
+            });
+            wave.push(PaneRelink {
+                view,
+                workspace,
+                route: route.clone(),
+                plan,
+            });
+        }
+    }
+}
+
+/// Dials `waves`: the front at once, the back once every front replay has
+/// settled (or [`FRONT_WAVE_HEAD_START`] runs out). A back pane the user
+/// brings on screen in the meantime goes at once.
+fn dial_relinks(cx: &mut gpui::App, waves: RelinkWaves) {
+    let RelinkWaves { front, mut back } = waves;
+    if front.is_empty() || back.is_empty() {
+        for relink in front.into_iter().chain(back) {
+            dial_relink(cx, relink, None);
+        }
+        return;
+    }
+    let ahead: Vec<FrontSlot> = front
+        .into_iter()
+        .map(|relink| {
+            let slot = FrontSlot::default();
+            dial_relink(cx, relink, Some(slot.clone()));
+            slot
+        })
+        .collect();
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        loop {
+            let settled = ahead.iter().all(FrontSlot::settled);
+            if settled || started.elapsed() >= FRONT_WAVE_HEAD_START {
+                break;
+            }
+            cx.background_executor().timer(FRONT_WAVE_POLL).await;
+            // A tab switched to while it waits is on screen now; it does not
+            // wait behind panes the user has stopped looking at.
+            let promoted: Vec<PaneRelink> = cx.update(|cx| {
+                let (now, later) = std::mem::take(&mut back)
+                    .into_iter()
+                    .partition(|relink: &PaneRelink| relink.view.read(cx).is_displayed());
+                back = later;
+                now
+            });
+            if !promoted.is_empty() {
+                cx.update(|cx| {
+                    for relink in promoted {
+                        dial_relink(cx, relink, None);
+                    }
+                });
+            }
+        }
+        log::info!(
+            "front panes settled in {:?}; relinking the other {}",
+            started.elapsed(),
+            back.len()
+        );
+        cx.update(|cx| {
+            for relink in back {
+                // Its tab may have closed while it waited; a pane no window
+                // holds any more is not asked back.
+                if panes_of(cx, relink.workspace).contains(&relink.view) {
+                    dial_relink(cx, relink, None);
+                } else {
+                    relink.view.update(cx, |view, _| view.relink_settled());
                 }
             }
-        })
-        .detach();
+        });
+    })
+    .detach();
+}
+
+/// Where one front-wave relink has got to, for the back wave to wait on.
+#[derive(Clone, Default)]
+struct FrontSlot(Rc<RefCell<FrontState>>);
+
+#[derive(Default)]
+enum FrontState {
+    #[default]
+    Dialling,
+    Replaying(Arc<AtomicBool>),
+    Over,
+}
+
+impl FrontSlot {
+    fn settled(&self) -> bool {
+        match &*self.0.borrow() {
+            FrontState::Dialling => false,
+            FrontState::Replaying(flag) => flag.load(Ordering::Acquire),
+            FrontState::Over => true,
+        }
     }
+
+    fn set(&self, state: FrontState) {
+        *self.0.borrow_mut() = state;
+    }
+}
+
+fn dial_relink(cx: &mut gpui::App, relink: PaneRelink, slot: Option<FrontSlot>) {
+    let PaneRelink {
+        view,
+        route,
+        plan: (pane_id, size, cell_w, cell_h),
+        ..
+    } = relink;
+    let opening = route.clone();
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .background_executor()
+            .spawn(async move {
+                crate::terminal::RemoteTerminal::open_relink(
+                    &opening, pane_id, size, cell_w, cell_h,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await;
+        let state = match opened {
+            Ok((stream, buffered)) => view.update(cx, |view, cx| {
+                match view.adopt_relink(stream, buffered, &route, size, cell_w, cell_h, cx) {
+                    Ok(()) => FrontState::Replaying(view.replay_settled()),
+                    Err(e) => {
+                        view.relink_settled();
+                        log::warn!("pane {pane_id} re-attached but could not be adopted: {e}");
+                        FrontState::Over
+                    }
+                }
+            }),
+            Err(e) => {
+                view.update(cx, |view, _| view.relink_settled());
+                log::warn!("could not relink pane {pane_id}: {e}");
+                FrontState::Over
+            }
+        };
+        if let Some(slot) = slot {
+            slot.set(state);
+        }
+    })
+    .detach();
 }
 
 /// Finds panes whose links died while their machine's control link stayed up,
 /// and asks for them back on a per-workspace backoff. Runs from the pump's
 /// `live` branch, so a machine that is unreachable never gets here — its
-/// panes come back through `relink_panes` when the machine-level reconnect
+/// panes come back through `claim_relinks` when the machine-level reconnect
 /// lands.
 fn pump_pane_relinks(cx: &mut gpui::App, host: HostId) {
     let now = Instant::now();
@@ -2479,7 +2653,7 @@ fn relink_dead_panes(
         );
     }
     // Claimed pane by pane as well as workspace by workspace: the machine
-    // supervisor's own `relink_panes` reads the same flag, and two `Attach`es
+    // supervisor's own `claim_relinks` reads the same flag, and two `Attach`es
     // for one pane_id do not queue — the daemon's second one kicks the first.
     let plans: Vec<_> = panes
         .iter()
@@ -2676,6 +2850,20 @@ fn park(pending: remote_connect::PendingAuth) {
     if let Ok(mut parked) = PARKED.lock() {
         parked.push(pending);
     }
+}
+
+/// [`panes_of`], split the way [`Tty7App::panes_front_first`] splits it.
+fn panes_front_first_of(
+    cx: &mut gpui::App,
+    workspace: WorkspaceId,
+) -> (Vec<TerminalViewEntity>, Vec<TerminalViewEntity>) {
+    let Some(app) = crate::ui::windows::WindowRegistry::app_for(cx, workspace) else {
+        return Default::default();
+    };
+    let Some(app) = app.upgrade() else {
+        return Default::default();
+    };
+    app.read(cx).panes_front_first()
 }
 
 fn panes_of(

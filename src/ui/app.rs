@@ -13736,6 +13736,31 @@ mod displayed_gpui_tests {
         });
     }
 
+    /// A reconnect brings the tab on screen back before the rest: its panes
+    /// lead the relink, and every other tab's follow, the one used most
+    /// recently first.
+    #[gpui::test]
+    fn a_relink_puts_the_tab_on_screen_in_front(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.activate(2, window, cx);
+            app.touch_active_tab();
+            app.activate(1, window, cx);
+            app.touch_active_tab();
+            let ids = |views: Vec<gpui::Entity<crate::terminal::view::TerminalView>>| {
+                views.iter().map(|v| v.entity_id()).collect::<Vec<_>>()
+            };
+            let (front, back) = app.panes_front_first();
+            assert_eq!(ids(front), vec![pane_id(app, 1)], "the active tab leads");
+            assert_eq!(
+                ids(back),
+                vec![pane_id(app, 2), pane_id(app, 0)],
+                "then the rest, most recently used first"
+            );
+        });
+    }
+
     #[gpui::test]
     fn a_pane_nobody_declared_counts_as_displayed(cx: &mut TestAppContext) {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
