@@ -82,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
+  Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
+  selected it kept the chord, so a full-screen program that keeps its own
+  selection and binds copy to the same chord, like Claude Code's fullscreen
+  renderer, never saw it. When the program has turned on the kitty keyboard
+  protocol and nothing is selected in tty7, Ctrl+Shift+C now reaches it.
+  Without the protocol, and at a prompt tty7's editor owns, Copy keeps the
+  chord as before, since there it could only arrive as Ctrl+C (#1378).
+
 - **⌘C copies in Claude Code's fullscreen mode** — A full-screen program
   that keeps its own selection, like Claude Code's fullscreen renderer, binds
   copy to ⌘C, but tty7 never told it Cmd was held, so with nothing selected

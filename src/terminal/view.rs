@@ -479,6 +479,9 @@ pub struct TerminalView {
     /// see [`super::composer`].
     pub(super) composer: Option<super::composer::Composer>,
     pub(super) composer_focused: bool,
+    /// Set by the Copy action when it hands its chord back to a kitty app
+    /// with nothing selected; `on_key_down` then sends that keystroke itself.
+    copy_handed_back: bool,
     pub(super) search_case_sensitive: bool,
     pub(super) search_regex: bool,
     pub(super) search_regex_error: bool,
@@ -2066,6 +2069,7 @@ impl TerminalView {
             search_focused: false,
             composer: None,
             composer_focused: false,
+            copy_handed_back: false,
             search_case_sensitive: false,
             search_regex: false,
             search_regex_error: false,
@@ -2770,6 +2774,7 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let copy_handed_back = std::mem::take(&mut self.copy_handed_back);
         let link_dropped_on_a_remote_pane =
             self.workspace().is_some() && !self.terminal.child_exited();
         if self.terminal.exited && !link_dropped_on_a_remote_pane {
@@ -2810,6 +2815,29 @@ impl TerminalView {
                 self.close_search(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        // The Copy action handed its chord back: a kitty app owns the keyboard
+        // and nothing is selected. Confirm the keystroke actually matches a
+        // single-keystroke Copy binding (so a menu or palette dispatch cannot
+        // hijack the next unrelated key), encode it from one reading of the
+        // keyboard modes so it cannot leave as ETX if the app drops the
+        // protocol in between, and keep it out of the interrupt bookkeeping
+        // below: CSI 99;6u is not an interrupt.
+        if copy_handed_back
+            && window
+                .bindings_for_action(&CopyText)
+                .iter()
+                .any(|b| matches!(b.keystrokes(), [only] if ks.should_match(only)))
+        {
+            let flags = self.key_flags();
+            if flags.kitty_active() && !self.input_active() {
+                if let Some(bytes) = super::input::keystroke_to_bytes(ks, flags) {
+                    self.send_shortcut_bytes(&bytes, ks.key.as_str(), cx);
+                }
+            }
+            cx.stop_propagation();
             return;
         }
 
@@ -8126,8 +8154,28 @@ impl Render for TerminalView {
                     this.drop_remote_path(drag, cx);
                 },
             ))
-            .on_action(cx.listener(|this, _: &CopyText, _w, cx| {
-                this.copy_contextual(false, false, cx);
+            .on_action(cx.listener(|this, _: &CopyText, window, cx| {
+                // Nothing selected, and an app that negotiated the kitty
+                // protocol owns the keyboard: it may keep a selection of its
+                // own (Claude Code binds copy to Ctrl+Shift+C off macOS), so
+                // hand the chord back for `on_key_down` to send as kitty
+                // spells it, CSI 99;6u. Without the protocol Ctrl+Shift+C
+                // could only leave as ETX, an interrupt, and the prompt editor
+                // would read it as Ctrl+C, so both keep it here. Only a
+                // single-keystroke binding is handed back: of `ctrl-k ctrl-c`
+                // the key handler would see just the Ctrl+C.
+                let copy_bindings = window.bindings_for_action(&CopyText);
+                if !this.copy_contextual(false, false, cx)
+                    && !this.input_active()
+                    && this.key_flags().kitty_active()
+                    && !copy_bindings.is_empty()
+                    && copy_bindings
+                        .iter()
+                        .all(|binding| binding.keystrokes().len() == 1)
+                {
+                    this.copy_handed_back = true;
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &CopyRaw, _w, cx| {
                 // Nothing selected: let the chord reach the key handler.
@@ -14583,6 +14631,244 @@ mod gpui_tests {
         vcx.simulate_keystrokes("cmd-c");
         vcx.simulate_keystrokes("ctrl-a");
         assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x01]));
+    }
+
+    /// Off macOS Copy is Ctrl+Shift+C, and Claude Code's fullscreen mode binds
+    /// its own copy to the same chord. With nothing selected in the pane and
+    /// the kitty protocol on, the chord reaches the app instead of dying in
+    /// the Copy action.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_with_nothing_selected_reaches_a_kitty_tui(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                assert!(!view.has_selection());
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;6u".to_vec())
+        );
+    }
+
+    /// Dispatching `CopyText` from a menu or command palette (not a keystroke)
+    /// must not hijack the next unrelated key press.
+    #[gpui::test]
+    fn dispatched_copy_action_does_not_hijack_next_keystroke(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+                window.dispatch_action(Box::new(CopyText), cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        // Cmd+C should still go through `handle_cmd_shortcut` / Super path,
+        // not be swallowed as an unencoded `CopyText` hand-back.
+        vcx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;9u".to_vec())
+        );
+    }
+
+    /// Without the kitty protocol Ctrl+Shift+C has no spelling but ETX, which
+    /// would interrupt the foreground program, so Copy keeps it: the next key
+    /// is the first thing the PTY sees.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_with_nothing_selected_sends_nothing_without_kitty(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x01]));
+    }
+
+    /// A selection in the pane is still tty7's to copy, kitty or not: the
+    /// chord copies it and the app hears nothing.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_copies_a_pane_selection_under_kitty(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1uhello".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    // key_flags takes the term lock itself: ask it first.
+                    let kitty = view.key_flags().kitty_active();
+                    let term = view.terminal.term.lock();
+                    kitty && term.grid()[Line(0)][Column(4)].c == 'o'
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                let mut sel = Selection::new(
+                    SelectionType::Simple,
+                    Point::new(Line(0), Column(0)),
+                    Side::Left,
+                );
+                sel.update(Point::new(Line(0), Column(4)), Side::Right);
+                view.terminal.term.lock().selection = Some(sel);
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        assert_eq!(
+            vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("hello".to_string())
+        );
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[97;5u".to_vec())
+        );
+    }
+
+    /// A shell can turn the kitty protocol on at a prompt the editor owns.
+    /// There Ctrl+Shift+C must not reach the editor, which reads it as Ctrl+C,
+    /// nor the PTY: the line stays as typed and nothing is sent.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_at_an_editor_prompt_under_kitty_sends_nothing(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        prompt_ready(&window, cx, &mut daemon);
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.input_active(), "the editor owns the prompt");
+                assert!(view.key_flags().kitty_active());
+                view.commit_text("echo hi", cx);
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+        window
+            .update(&mut vcx, |view, _, _| {
+                assert_eq!(view.cmd.text(), "echo hi")
+            })
+            .unwrap();
+    }
+
+    /// Of a two-keystroke Copy binding the key handler would see only the last
+    /// keystroke -- Ctrl+C for `ctrl-k ctrl-c`, an interrupt -- so with such a
+    /// binding Copy hands nothing back, even under kitty with nothing selected.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn a_two_keystroke_copy_binding_hands_nothing_back(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| {
+            crate::ui::keymap::init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-k ctrl-c",
+                CopyText,
+                Some("Terminal"),
+            )]);
+        });
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-k ctrl-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[97;5u".to_vec())
+        );
     }
 
     #[gpui::test]
