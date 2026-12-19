@@ -7,6 +7,7 @@
 //! reports how it is doing in `status.json` there for the GUI to show.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
@@ -14,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use iroh::endpoint::{BindOpts, presets};
-use iroh::{Endpoint, SecretKey, Watcher as _};
+use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher as _};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::sync::oneshot;
-use tty7_mobile_proto::{ALPN, MDNS_SERVICE, PairCode};
+use tty7_mobile_proto::{ALPN, EXTRA_RELAY_URL, MDNS_SERVICE, PairCode, RELAY_URL_ENV};
 
 use crate::daemon::Daemon;
 use crate::identity;
@@ -277,10 +278,50 @@ async fn relay_down_for(endpoint: &Endpoint, span: Duration) {
     }
 }
 
+/// Builds the relay mode for gateway endpoints: n0's default production relays
+/// plus [`EXTRA_RELAY_URL`], or a custom relay map when [`RELAY_URL_ENV`] is
+/// set.
+fn relay_mode() -> RelayMode {
+    relay_mode_from(
+        iroh::endpoint::default_relay_mode(),
+        std::env::var(RELAY_URL_ENV).ok().as_deref(),
+    )
+}
+
+fn relay_mode_from(base: RelayMode, env_override: Option<&str>) -> RelayMode {
+    if let Some(raw) = env_override {
+        let urls: Vec<RelayUrl> = raw
+            .split([',', ' ', '\t', '\n', '\r'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| match RelayUrl::from_str(s) {
+                Ok(url) => Some(url),
+                Err(e) => {
+                    log::warn!("mobile gateway: ignoring invalid {RELAY_URL_ENV} entry {s:?}: {e}");
+                    None
+                }
+            })
+            .collect();
+        if !urls.is_empty() {
+            return RelayMode::Custom(RelayMap::from_iter(urls));
+        }
+    }
+    if base != RelayMode::Default {
+        return base;
+    }
+    let map = base.relay_map();
+    if let Ok(extra) = RelayUrl::from_str(EXTRA_RELAY_URL) {
+        map.insert(extra.clone(), Arc::new(extra.into()));
+    }
+    RelayMode::Custom(map)
+}
+
 /// Whether a relay answers by `route`, asked on a throwaway endpoint so the
 /// one phones use is not disturbed.
 async fn reaches_relay(route: &Route) -> bool {
-    let mut builder = Endpoint::builder(presets::N0).clear_address_lookup();
+    let mut builder = Endpoint::builder(presets::N0)
+        .relay_mode(relay_mode())
+        .clear_address_lookup();
     if let Some(proxy) = route.proxy() {
         builder = builder.proxy_url(proxy.clone());
     }
@@ -313,6 +354,7 @@ async fn bind(key: SecretKey, port: Option<u16>, route: &Route) -> Result<Endpoi
     let mut failures = Vec::new();
     for (port, mdns) in attempts {
         let mut builder = Endpoint::builder(presets::N0)
+            .relay_mode(relay_mode())
             .secret_key(key.clone())
             .alpns(vec![ALPN.to_vec()])
             .clear_ip_transports()
@@ -384,4 +426,28 @@ pub fn pair_code(state: &State, ttl: Duration) -> Result<PairOffer> {
     }
     .encode();
     Ok(PairOffer { code, secret })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_relay_mode_keeps_n0_and_adds_extra_relay() {
+        let default_map = RelayMode::Default.relay_map();
+        let mode = relay_mode_from(RelayMode::Default, None);
+        let map = mode.relay_map();
+        let extra = RelayUrl::from_str(EXTRA_RELAY_URL).unwrap();
+        assert!(map.contains(&extra));
+        assert_eq!(map.len(), default_map.len() + 1);
+    }
+
+    #[test]
+    fn env_override_replaces_relay_map() {
+        let mode = relay_mode_from(RelayMode::Default, Some("https://relay.example:3340"));
+        let map = mode.relay_map();
+        let custom = RelayUrl::from_str("https://relay.example:3340").unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.contains(&custom));
+    }
 }
