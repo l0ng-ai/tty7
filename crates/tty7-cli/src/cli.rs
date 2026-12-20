@@ -161,6 +161,28 @@ pub enum Command {
 
     #[command(subcommand, about = "The tty7-server process on this machine")]
     Server(ServerCmd),
+
+    #[command(
+        hide = true,
+        about = "Fork an agent session via its protocol and launch its TUI"
+    )]
+    AgentFork(AgentForkArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AgentForkArgs {
+    #[arg(value_name = "AGENT")]
+    pub agent: String,
+
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
+
+    #[arg(
+        last = true,
+        value_name = "ARGS",
+        help = "Extra flags passed through to the forked agent after `--`"
+    )]
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1181,5 +1203,36 @@ mod tests {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");
         }
+    }
+
+    #[test]
+    fn agent_fork_forwards_flags_after_separator() {
+        let Some(Command::AgentFork(args)) = parse(&[
+            "tty7",
+            "agent-fork",
+            "antigravity",
+            "abc-123",
+            "--",
+            "--model",
+            "pro",
+            "--dangerously-skip-permissions",
+        ])
+        .command
+        else {
+            panic!("agent-fork did not parse");
+        };
+        assert_eq!(args.agent, "antigravity");
+        assert_eq!(args.session_id, "abc-123");
+        assert_eq!(
+            args.extra_args,
+            ["--model", "pro", "--dangerously-skip-permissions"]
+        );
+
+        let Some(Command::AgentFork(args)) =
+            parse(&["tty7", "agent-fork", "antigravity", "abc-123"]).command
+        else {
+            panic!("agent-fork without extra args did not parse");
+        };
+        assert!(args.extra_args.is_empty());
     }
 }
