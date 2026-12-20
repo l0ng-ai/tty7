@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Kitty-graphics images for senders that upload once and re-place** — tty7
+  drew images fine when a program retransmitted them, which is what a
+  browser-style sender does, but dropped `a=p` (place an image transmitted
+  earlier) on the floor. That is how a TUI that owns its viewport repaints:
+  delete every placement, redraw the text, place the same image again — pi in
+  its default fullscreen mode does exactly this, so its images vanished on the
+  first repaint. Placements are now a first-class thing on the client: an
+  upload is filed under its `i=` id, an `a=p` arrives as a few dozen bytes of
+  geometry against pixels the client already decoded, and the paint path draws
+  the placement's source rect (`x=`/`y=`/`w=`/`h=`) inside its cell band — so a
+  scrolled image shows its visible rows instead of overdrawing the ones below.
+  `d=a` (kitty's "delete the placements, keep the pixels") had been treated as
+  `d=A` and threw the upload away, which the same repaint loop depends on; the
+  two selectors, and `i`/`I` and `p`/`P`, now differ as the protocol says. A
+  placement-only delete is also the later command, so an upload still decoding
+  when it arrives is filed but no longer drawn — keeping the pixels is what the
+  sender's next `a=p` needs, and dropping the placement is what the delete
+  asked for. Stacking order (`z=`) and sub-cell offsets (`X=`/`Y=`) are honored
+  too. Placements that arrive before an upload finishes decoding now wait for
+  its pixels, so an immediate repaint does not lose the image. A transmit-only
+  `a=t` stores the pixels without drawing until a later `a=p` places them.
+  Image commands inside synchronized output now use the cursor position from
+  that same frame, and the primary and alternate screens keep separate images.
+  Named images larger than the 64 MiB decoded-image budget are rejected without
+  evicting unrelated images. The changed daemon image frame uses protocol
+  version 7, so an older daemon follows the existing version-mismatch flow.
+  Graphics replay is bounded: if older placement events are evicted, they may
+  not reappear on reattach until the sender places the image again.
+
+- **The cell-size query is answered, so images are the right size** — `CSI 16 t`
+  asks for the cell in pixels. The VT parser hands `14` and `18` on to the
+  emulator and has no handler for `16`, so nobody answered and every sender
+  that asked (pi asks, to work out how many cells an image covers) fell back to
+  guessing. The daemon answers from the same metrics it gives the pty as
+  `ws_xpixel`/`ws_ypixel`, whether or not a window is attached.
+
+- **Pi shows images and links in tty7** — Pi picks its renderer from a fixed
+  `TERM_PROGRAM` allowlist instead of probing the terminal, so in a tty7 pane it
+  found no kitty graphics and no OSC 8 and fell back to `[Image: path]`. Panes
+  now carry `PI_IMAGE_PROTOCOL=kitty` and `PI_HYPERLINKS=1`, Pi's documented
+  overrides — true answers, rather than impersonating kitty to pass a string
+  check.
+
 - **Refresh in the Files header** — The Files tab's heading has a Refresh
   button, like the SFTP browser's, that re-reads every folder the tree is
   showing (#1244).
