@@ -9,6 +9,8 @@ actions!(
         DeleteWorkspace,
         RenameWorkspace,
         ToggleSwitcher,
+        NextWorkspace,
+        PrevWorkspace,
         SelectWorkspace1,
         SelectWorkspace2,
         SelectWorkspace3,
