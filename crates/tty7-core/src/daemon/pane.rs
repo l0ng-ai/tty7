@@ -3405,12 +3405,7 @@ fn detached_queries(st: &mut PaneState) -> Vec<Query> {
 /// What a client's emulator would have answered `query` with, `dark` being
 /// the theme the window last drew.
 fn detached_reply(query: Query, dark: bool) -> &'static [u8] {
-    match query {
-        // alacritty_terminal's `identify_terminal`: a VT102.
-        Query::DeviceAttributes => b"\x1b[?6c",
-        Query::ColorScheme if dark => b"\x1b[?997;1n",
-        Query::ColorScheme => b"\x1b[?997;2n",
-    }
+    query.reply(dark)
 }
 
 fn answer_queries(writer: &Mutex<Box<dyn Write + Send>>, owed: &[Query]) {
