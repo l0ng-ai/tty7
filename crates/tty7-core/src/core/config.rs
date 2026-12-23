@@ -379,6 +379,10 @@ pub struct Config {
     pub smooth_scroll: bool,
     #[serde(default = "default_true")]
     pub mouse_reporting: bool,
+    /// Forward unpressed pointer motion requested with DECSET 1003.
+    /// By default only Claude Code is excluded (#1366).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_motion_reporting: Option<bool>,
     /// Which modifier turns the wheel into a font zoom over a terminal.
     ///
     /// Off by default. It used to be the platform modifier, but on macOS that
@@ -864,6 +868,7 @@ impl Default for Config {
             mouse_scroll_multiplier: 1.0,
             smooth_scroll: true,
             mouse_reporting: true,
+            mouse_motion_reporting: None,
             mouse_zoom_modifier: MouseZoomModifier::default(),
             clipboard_trim_trailing_spaces: false,
             copy_join_wrapped: false,
@@ -2439,6 +2444,7 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.restore_session);
         assert!(cfg.mouse_reporting);
+        assert_eq!(cfg.mouse_motion_reporting, None);
         assert!(cfg.prompt_editor);
         assert!(cfg.tab_completion);
         assert!(cfg.history_search);
@@ -2448,6 +2454,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
         assert!(cfg.restore_session);
         assert!(cfg.mouse_reporting);
+        assert_eq!(cfg.mouse_motion_reporting, None);
         assert!(cfg.prompt_editor);
         assert!(cfg.tab_completion);
         assert!(cfg.history_search);
@@ -2462,11 +2469,15 @@ mod tests {
         assert!(!cfg.prompt_editor);
 
         let cfg: Config = serde_json::from_str(
-            r#"{"restore_session": false, "mouse_reporting": false, "bell": "audible"}"#,
+            r#"{"restore_session": false, "mouse_reporting": false, "mouse_motion_reporting": true, "bell": "audible"}"#,
         )
         .unwrap();
         assert!(!cfg.restore_session);
         assert!(!cfg.mouse_reporting);
+        assert_eq!(cfg.mouse_motion_reporting, Some(true));
+        let off: Config = serde_json::from_str(r#"{"mouse_motion_reporting": false}"#).unwrap();
+        assert_eq!(off.mouse_motion_reporting, Some(false));
+        assert!(off.mouse_reporting);
         assert_eq!(cfg.bell, BellMode::Audible);
 
         let cfg: Config = serde_json::from_str(r#"{"bell": "both"}"#).unwrap();
