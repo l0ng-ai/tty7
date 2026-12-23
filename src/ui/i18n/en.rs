@@ -751,8 +751,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsTabBarPositionDesc => "A strip on top or a sidebar on the left.",
         L10nKey::SettingsSidebarGrouping => "Auto grouping",
         L10nKey::SettingsSidebarGroupingDesc => {
-            "Group unpinned tabs by git repository, SSH tabs by host."
+            "Group unpinned tabs by git repository, SSH tabs by host. \"By repository or folder\" also groups tabs outside a repository by their working directory; \"Flat list\" turns auto grouping off."
         }
+        L10nKey::SettingsByRepo => "By repository",
+        L10nKey::SettingsByRepoOrFolder => "By repository or folder",
+        L10nKey::SettingsFlat => "Flat list",
         L10nKey::DocumentDock => "Dock beside terminal",
         L10nKey::DocumentFill => "Fill window",
         L10nKey::SettingsNotifications => "Notifications",
@@ -1090,7 +1093,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "tray menu bar status item agent attention system icon"
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
-            "tabs group grouping auto repo repository git ssh host pinned pin ungrouped header sidebar flat folder"
+            "tabs group grouping auto repo repository git ssh host pinned pin ungrouped header sidebar flat folder directory cwd project"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "double click word url path select semantic bracket email"
