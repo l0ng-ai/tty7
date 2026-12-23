@@ -72,6 +72,20 @@ mod tests {
         );
         assert_eq!(super::percent_decode("100%"), "100%");
     }
+
+    #[test]
+    fn android_and_raw_uploads_deliver_the_same_bytes() {
+        use tauri::ipc::InvokeBody;
+        let raw = InvokeBody::Raw(vec![0, 127, 128, 255]);
+        let json = InvokeBody::Json(serde_json::json!({"base64": "AH+A/w=="}));
+        assert_eq!(
+            super::upload_bytes(&json).unwrap(),
+            super::upload_bytes(&raw).unwrap()
+        );
+        for invalid in [serde_json::json!({}), serde_json::json!({"base64": "!"})] {
+            assert!(super::upload_bytes(&InvokeBody::Json(invalid)).is_err());
+        }
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -376,10 +390,33 @@ async fn tab_close(
         .map_err(err)
 }
 
-/// Sends a file to the machine for a pane, returning its path there. The
-/// file is the request's raw body, not JSON (a 20 MB photo would be 80 MB as
-/// a number array); which machine and the file's name ride in headers, the
-/// name percent-encoded since a header is ASCII.
+/// Android posts JSON. Other WebViews can send a binary body directly.
+fn upload_bytes(body: &tauri::ipc::InvokeBody) -> CmdResult<std::borrow::Cow<'_, [u8]>> {
+    use base64::Engine as _;
+    use std::borrow::Cow;
+    use tauri::ipc::InvokeBody;
+    use tty7_mobile_proto::MAX_UPLOAD;
+
+    match body {
+        InvokeBody::Raw(bytes) => Ok(Cow::Borrowed(bytes)),
+        InvokeBody::Json(value) => {
+            let encoded = value
+                .get("base64")
+                .and_then(|v| v.as_str())
+                .ok_or("missing file data")?;
+            if encoded.len() as u64 > MAX_UPLOAD.div_ceil(3) * 4 {
+                return Err("file too large".into());
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map(Cow::Owned)
+                .map_err(|_| "invalid file data".into())
+        }
+    }
+}
+
+/// Sends a file to the machine for a pane, returning its path there.
+/// The file name rides in a percent-encoded header since a header is ASCII.
 #[tauri::command]
 async fn upload(
     state: State<'_, Arc<AppState>>,
@@ -395,12 +432,10 @@ async fn upload(
     let host_id = header("x-host").ok_or("no machine given")?;
     let name = header("x-name").unwrap_or_default();
     let machine = header("x-machine").filter(|m| !m.is_empty());
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("the file did not arrive as bytes".into());
-    };
+    let bytes = upload_bytes(request.body())?;
     let session = state.session(&host_id).await?;
     session
-        .upload(machine.as_deref(), &name, bytes)
+        .upload(machine.as_deref(), &name, &bytes)
         .await
         .map_err(err)
 }
