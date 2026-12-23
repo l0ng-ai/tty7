@@ -199,6 +199,19 @@ pub enum Query {
     ColorScheme,
 }
 
+impl Query {
+    /// The reply a terminal emulator sends for this query, `dark` being the
+    /// active appearance.
+    pub fn reply(self, dark: bool) -> &'static [u8] {
+        match self {
+            // alacritty_terminal's `identify_terminal`: a VT102.
+            Query::DeviceAttributes => b"\x1b[?6c",
+            Query::ColorScheme if dark => b"\x1b[?997;1n",
+            Query::ColorScheme => b"\x1b[?997;2n",
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     #[default]
@@ -814,5 +827,13 @@ mod tests {
             modes.is_on(COLOR_SCHEME_UPDATES),
             "other OSCs leave it alone"
         );
+    }
+
+    #[test]
+    fn query_replies_match_expected_sequences() {
+        assert_eq!(Query::DeviceAttributes.reply(false), b"\x1b[?6c");
+        assert_eq!(Query::DeviceAttributes.reply(true), b"\x1b[?6c");
+        assert_eq!(Query::ColorScheme.reply(true), b"\x1b[?997;1n");
+        assert_eq!(Query::ColorScheme.reply(false), b"\x1b[?997;2n");
     }
 }
