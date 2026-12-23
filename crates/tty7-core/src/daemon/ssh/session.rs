@@ -199,6 +199,10 @@ pub struct CommandChannel {
 }
 
 impl CommandChannel {
+    pub(super) fn into_stream(mut self) -> russh::ChannelStream<Msg> {
+        self.channel.take().expect("held until drop").into_stream()
+    }
+
     fn new(channel: Channel<Msg>) -> Self {
         Self {
             channel: Some(channel),
@@ -242,7 +246,7 @@ impl Drop for CommandChannel {
 /// all taken, by channels still running or by ones never closed. It says
 /// nothing about this channel and everything about the connection — which is
 /// full, not broken: every session already on it keeps working.
-fn refuses_every_session(e: &russh::Error) -> bool {
+pub(super) fn refuses_every_session(e: &russh::Error) -> bool {
     matches!(
         e,
         russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed)
@@ -267,6 +271,9 @@ pub struct SshConnection {
     /// When the server last refused a session here for being at its limit.
     /// See [`SshConnection::is_saturated`].
     saturated_at: Mutex<Option<Instant>>,
+    /// Kept for this connection's lifetime, even if the SFTP channel had
+    /// to open on another transport because this one was full.
+    pub(super) sftp: tokio::sync::Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
 }
 
 impl SshConnection {
@@ -283,6 +290,7 @@ impl SshConnection {
             remote_entry: tokio::sync::Mutex::new(None),
             proved_server: Mutex::new(None),
             saturated_at: Mutex::new(None),
+            sftp: tokio::sync::Mutex::new(None),
         })
     }
 

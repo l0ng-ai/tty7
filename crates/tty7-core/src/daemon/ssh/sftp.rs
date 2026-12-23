@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use russh_sftp::client::SftpSession;
@@ -10,11 +10,11 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::daemon::protocol::{
-    SftpEntry, SftpEntryKind, SftpJobProgress, SftpJobState, SftpOp, SftpOpResult,
+    NativeSshSpec, SftpEntry, SftpEntryKind, SftpJobProgress, SftpJobState, SftpOp, SftpOpResult,
     SftpTransferKind, SftpTransferSpec,
 };
 
-use super::{ConnectionKey, SshConnection, SshManager};
+use super::{MAX_SATURATED_RETRIES, SshConnection, SshManager, declining_broker};
 
 const CHUNK: usize = 256 * 1024;
 
@@ -246,17 +246,75 @@ impl Job {
     }
 }
 
-struct SessionSlot {
-    inner: tokio::sync::Mutex<Option<CachedSession>>,
+/// Panes and workspaces can dial a sibling connection. Installation runs
+/// against a specific transport and handles saturation in its own caller.
+#[derive(Clone, Copy)]
+pub struct SftpTarget<'a> {
+    conn: &'a Arc<SshConnection>,
+    spec: Option<&'a NativeSshSpec>,
 }
 
-struct CachedSession {
-    conn: Weak<SshConnection>,
-    sftp: Arc<SftpSession>,
+impl<'a> From<&'a Arc<SshConnection>> for SftpTarget<'a> {
+    fn from(conn: &'a Arc<SshConnection>) -> Self {
+        Self { conn, spec: None }
+    }
+}
+
+impl<'a> SftpTarget<'a> {
+    pub(crate) fn new(conn: &'a Arc<SshConnection>, spec: &'a NativeSshSpec) -> Self {
+        Self {
+            conn,
+            spec: Some(spec),
+        }
+    }
+
+    async fn open_channel(self) -> Result<super::session::CommandChannel, String> {
+        let mut conn = self.conn.clone();
+        let mut reused = true;
+        let mut retries = 0;
+        loop {
+            let err = match conn.open_command_channel().await {
+                Ok(channel) => return Ok(channel),
+                Err(err) => err,
+            };
+            let Some(spec) = self.spec.filter(|_| {
+                reused
+                    && retries < MAX_SATURATED_RETRIES
+                    && super::session::refuses_every_session(&err)
+            }) else {
+                return Err(format!("open sftp channel failed: {err}"));
+            };
+            // The original transport stays up for its panes. Only retry the
+            // open, before any SFTP request has gone on the wire. An SFTP
+            // request has no prompt/response stream for interactive auth.
+            retries += 1;
+            let asked = Arc::new(Mutex::new(None));
+            let broker = declining_broker(asked.clone());
+            (conn, reused) = SshManager::global()
+                .open_connection(spec, &broker)
+                .await
+                .map_err(|err| match *asked.lock().unwrap() {
+                    Some(need) => format!(
+                        "SSH session limit reached. Another connection needs input ({need:?}). \
+                         Close a remote tab or open another SSH connection and retry."
+                    ),
+                    None => format!("could not open another SSH connection for SFTP: {err}"),
+                })?;
+        }
+    }
+
+    async fn session(self) -> Result<Arc<SftpSession>, String> {
+        let mut slot = self.conn.sftp.lock().await;
+        if let Some(sftp) = slot.as_ref().filter(|_| self.conn.is_alive()) {
+            return Ok(sftp.clone());
+        }
+        let sftp = open_sftp(self).await?;
+        *slot = Some(sftp.clone());
+        Ok(sftp)
+    }
 }
 
 pub struct SftpManager {
-    sessions: Mutex<HashMap<ConnectionKey, Arc<SessionSlot>>>,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     next_job: AtomicU64,
 }
@@ -265,16 +323,22 @@ impl SftpManager {
     pub fn global() -> &'static SftpManager {
         static MANAGER: OnceLock<SftpManager> = OnceLock::new();
         MANAGER.get_or_init(|| SftpManager {
-            sessions: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
         })
     }
 
-    pub fn list(&self, conn: &Arc<SshConnection>, path: &str) -> Result<Vec<SftpEntry>, String> {
+    pub fn list<'a>(
+        &self,
+        target: impl Into<SftpTarget<'a>>,
+        path: &str,
+    ) -> Result<Vec<SftpEntry>, String> {
         SshManager::global().handle().block_on(async {
-            self.with_session(conn, |sftp| async move { list_dir(&sftp, path).await })
-                .await
+            self.with_session(
+                target.into(),
+                |sftp| async move { list_dir(&sftp, path).await },
+            )
+            .await
         })
     }
 
@@ -286,7 +350,7 @@ impl SftpManager {
         on_progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<(), String> {
         SshManager::global().handle().block_on(async {
-            self.with_session(conn, |sftp| async move {
+            self.with_session(conn.into(), |sftp| async move {
                 let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
                 let mut file = sftp
                     .open_with_flags(path.to_string(), flags)
@@ -306,9 +370,9 @@ impl SftpManager {
         })
     }
 
-    pub fn op(&self, conn: &Arc<SshConnection>, op: &SftpOp) -> SftpOpResult {
+    pub fn op<'a>(&self, target: impl Into<SftpTarget<'a>>, op: &SftpOp) -> SftpOpResult {
         let result = SshManager::global().handle().block_on(async {
-            self.with_session(conn, |sftp| async move { run_op(&sftp, op).await })
+            self.with_session(target.into(), |sftp| async move { run_op(&sftp, op).await })
                 .await
         });
         match result {
@@ -317,14 +381,14 @@ impl SftpManager {
         }
     }
 
-    pub fn start_transfer(
+    pub fn start_transfer<'a>(
         &'static self,
-        conn: &Arc<SshConnection>,
+        target: impl Into<SftpTarget<'a>>,
         spec: SftpTransferSpec,
     ) -> Result<u64, String> {
         let sftp = SshManager::global()
             .handle()
-            .block_on(async { self.session_for(conn).await })?;
+            .block_on(target.into().session())?;
 
         let id = self.next_job.fetch_add(1, Ordering::Relaxed);
         let job = Arc::new(Job {
@@ -373,55 +437,37 @@ impl SftpManager {
         out
     }
 
-    async fn with_session<T, F, Fut>(&self, conn: &Arc<SshConnection>, f: F) -> Result<T, String>
+    async fn with_session<T, F, Fut>(&self, target: SftpTarget<'_>, f: F) -> Result<T, String>
     where
         F: Fn(Arc<SftpSession>) -> Fut,
         Fut: Future<Output = Result<T, String>>,
     {
-        let sftp = self.session_for(conn).await?;
-        match f(sftp).await {
+        let sftp = target.session().await?;
+        match f(sftp.clone()).await {
             Ok(v) => Ok(v),
             Err(e) if is_transport_failure(&e) => {
-                self.invalidate(conn.key());
-                let sftp = self.session_for(conn).await?;
-                f(sftp).await
+                let mut slot = target.conn.sftp.lock().await;
+                if slot
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, &sftp))
+                {
+                    *slot = None;
+                }
+                drop(slot);
+                drop(sftp);
+                f(target.session().await?).await
             }
             Err(e) => Err(e),
         }
     }
-
-    async fn session_for(&self, conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
-        let slot = {
-            let mut map = self.sessions.lock().unwrap();
-            map.entry(conn.key().clone())
-                .or_insert_with(|| {
-                    Arc::new(SessionSlot {
-                        inner: tokio::sync::Mutex::new(None),
-                    })
-                })
-                .clone()
-        };
-        let mut guard = slot.inner.lock().await;
-        if let Some(cached) = guard.as_ref() {
-            let same = cached.conn.upgrade().is_some_and(|c| Arc::ptr_eq(&c, conn));
-            if same && conn.is_alive() {
-                return Ok(cached.sftp.clone());
-            }
-        }
-        let sftp = open_sftp(conn).await?;
-        *guard = Some(CachedSession {
-            conn: Arc::downgrade(conn),
-            sftp: sftp.clone(),
-        });
-        Ok(sftp)
-    }
-
-    fn invalidate(&self, key: &ConnectionKey) {
-        self.sessions.lock().unwrap().remove(key);
-    }
 }
 
 fn is_transport_failure(msg: &str) -> bool {
+    // A sibling transport can close while the original pane is still
+    // alive. russh-sftp reports this before sending the next request.
+    if matches!(msg, "session closed" | "rename failed: session closed") {
+        return true;
+    }
     const MARKERS: &[&str] = &[
         "I/O:",
         "Unexpected EOF",
@@ -448,11 +494,8 @@ const SFTP_EXITED: &str = "the server's SFTP program exited before it answered â
 /// has its own cause on the server and its own fix, so each is told apart
 /// here: the subsystem request's answer is read instead of ignored, and the
 /// first bytes back are checked to be an SFTP version reply.
-async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
-    let mut channel = conn
-        .open_session_channel()
-        .await
-        .map_err(|e| format!("open sftp channel failed: {e}"))?;
+async fn open_sftp(target: SftpTarget<'_>) -> Result<Arc<SftpSession>, String> {
+    let mut channel = target.open_channel().await?;
     channel
         .request_subsystem(true, "sftp")
         .await
@@ -1116,7 +1159,7 @@ fn preserve_mode(_path: &Path, _mode: Option<u32>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{FakeSshd, Subsystem};
+    use super::super::test_support::{Exec, FakeSshd, Subsystem};
     use super::*;
 
     /// Opens SFTP on a server that answers as `subsystem` says, giving up
@@ -1124,7 +1167,7 @@ mod tests {
     /// waits that long fails instead of passing on the old message.
     async fn start_sftp(subsystem: Subsystem) -> Result<Arc<SftpSession>, String> {
         let sshd = FakeSshd::with_subsystem(subsystem).await;
-        tokio::time::timeout(Duration::from_secs(5), open_sftp(&sshd.conn))
+        tokio::time::timeout(Duration::from_secs(5), open_sftp((&sshd.conn).into()))
             .await
             .unwrap_or_else(|_| Err("still waiting after 5s".into()))
     }
@@ -1141,8 +1184,41 @@ mod tests {
     /// out the init timeout and then said only "Timeout".
     #[tokio::test]
     async fn a_refused_sftp_subsystem_is_reported_as_refused() {
-        let err = start_sftp(Subsystem::Refused).await.err().expect("refused");
+        let sshd = FakeSshd::with_subsystem(Subsystem::Refused).await;
+        let target = SftpTarget::new(&sshd.conn, &sshd.spec);
+        let err = tokio::time::timeout(Duration::from_secs(5), target.session())
+            .await
+            .expect("prompt refusal")
+            .err()
+            .expect("refused");
         assert!(err.contains("Subsystem sftp"), "{err}");
+        sshd.wait_for_closed(1).await;
+        assert_eq!(sshd.second_opened(), 0);
+    }
+
+    #[tokio::test]
+    async fn sftp_stops_if_a_fresh_connection_refuses_its_first_channel() {
+        let sshd = FakeSshd::connect(Exec::Hangs, Some(0)).await;
+        let target = SftpTarget::new(&sshd.conn, &sshd.spec);
+        let err = target.session().await.err().expect("no sessions allowed");
+        assert!(err.contains("ConnectFailed"), "{err}");
+        assert_eq!(sshd.refused(), 1);
+        assert_eq!(sshd.second_refused(), 1);
+    }
+
+    #[tokio::test]
+    async fn sftp_uses_an_existing_connection_with_room() {
+        let sshd = FakeSshd::connect(Exec::Hangs, Some(1)).await;
+        let _pane = sshd.conn.open_session_channel().await.unwrap();
+        let broker = declining_broker(Arc::default());
+        let (spare, _) = SshManager::global()
+            .open_connection(&sshd.spec, &broker)
+            .await
+            .unwrap();
+        let target = SftpTarget::new(&sshd.conn, &sshd.spec);
+        target.session().await.expect("use the spare connection");
+        assert_eq!(sshd.second_opened(), 1);
+        assert!(spare.is_alive());
     }
 
     #[tokio::test]
@@ -1231,6 +1307,7 @@ mod tests {
 
     #[test]
     fn is_transport_failure_distinguishes_channel_from_logical_errors() {
+        assert!(is_transport_failure("session closed"));
         assert!(is_transport_failure("I/O: broken pipe"));
         assert!(is_transport_failure("rename failed: I/O: connection reset"));
         assert!(is_transport_failure("Unexpected EOF on stream"));

@@ -209,7 +209,7 @@ impl SshManager {
     pub fn spawn_native_session(
         &'static self,
         pane_id: u64,
-        spec: Box<NativeSshSpec>,
+        spec: Arc<NativeSshSpec>,
         remote_start_dir: Option<String>,
         size: WinSize,
         broker: Arc<PromptBroker>,
