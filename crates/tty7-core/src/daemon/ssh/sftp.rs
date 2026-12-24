@@ -386,9 +386,9 @@ impl SftpManager {
         target: impl Into<SftpTarget<'a>>,
         spec: SftpTransferSpec,
     ) -> Result<u64, String> {
-        let sftp = SshManager::global()
-            .handle()
-            .block_on(target.into().session())?;
+        let target = target.into();
+        let sftp = SshManager::global().handle().block_on(target.session())?;
+        let owner = Arc::downgrade(target.conn);
 
         let id = self.next_job.fetch_add(1, Ordering::Relaxed);
         let job = Arc::new(Job {
@@ -404,7 +404,7 @@ impl SftpManager {
         self.jobs.lock().unwrap().insert(id, job.clone());
 
         SshManager::global().handle().spawn(async move {
-            run_transfer(sftp, spec, job).await;
+            run_transfer(owner, sftp, spec, job).await;
         });
         Ok(id)
     }
@@ -446,14 +446,7 @@ impl SftpManager {
         match f(sftp.clone()).await {
             Ok(v) => Ok(v),
             Err(e) if is_transport_failure(&e) => {
-                let mut slot = target.conn.sftp.lock().await;
-                if slot
-                    .as_ref()
-                    .is_some_and(|cached| Arc::ptr_eq(cached, &sftp))
-                {
-                    *slot = None;
-                }
-                drop(slot);
+                invalidate_session(target.conn, &sftp).await;
                 drop(sftp);
                 f(target.session().await?).await
             }
@@ -462,10 +455,24 @@ impl SftpManager {
     }
 }
 
+// An older request may finish after another has already replaced the channel.
+async fn invalidate_session(conn: &SshConnection, sftp: &Arc<SftpSession>) {
+    let mut slot = conn.sftp.lock().await;
+    if slot
+        .as_ref()
+        .is_some_and(|cached| Arc::ptr_eq(cached, sftp))
+    {
+        *slot = None;
+    }
+}
+
 fn is_transport_failure(msg: &str) -> bool {
     // A sibling transport can close while the original pane is still
     // alive. russh-sftp reports this before sending the next request.
-    if matches!(msg, "session closed" | "rename failed: session closed") {
+    if matches!(
+        msg,
+        "session closed" | "rename failed: session closed" | "open remote temp: session closed"
+    ) {
         return true;
     }
     const MARKERS: &[&str] = &[
@@ -850,11 +857,24 @@ async fn remove_dir_recursive(sftp: &SftpSession, path: &str) -> Result<(), Stri
     Ok(())
 }
 
-async fn run_transfer(sftp: Arc<SftpSession>, spec: SftpTransferSpec, job: Arc<Job>) {
+async fn run_transfer(
+    owner: std::sync::Weak<SshConnection>,
+    sftp: Arc<SftpSession>,
+    spec: SftpTransferSpec,
+    job: Arc<Job>,
+) {
     let result = match spec.kind {
         SftpTransferKind::Download => download(&sftp, &spec, &job).await,
         SftpTransferKind::Upload => upload(&sftp, &spec, &job).await,
     };
+    // A transfer may have written data. Leave retries to the caller, but
+    // ensure the next attempt doesn't inherit a broken SFTP channel.
+    if let Err(e) = &result
+        && is_transport_failure(e)
+        && let Some(conn) = owner.upgrade()
+    {
+        invalidate_session(&conn, &sftp).await;
+    }
     match result {
         Ok(()) => job.finish(),
         Err(_) if job.is_cancelled() => job.mark_cancelled(),
@@ -1204,6 +1224,38 @@ mod tests {
         assert!(err.contains("ConnectFailed"), "{err}");
         assert_eq!(sshd.refused(), 1);
         assert_eq!(sshd.second_refused(), 1);
+    }
+
+    #[test]
+    fn a_transfer_on_a_closed_session_evicts_it_for_the_next_attempt() {
+        let rt = SshManager::global().handle();
+        let sshd = rt.block_on(FakeSshd::connect(Exec::Hangs, None));
+        let target = SftpTarget::new(&sshd.conn, &sshd.spec);
+        let session = rt.block_on(target.session()).unwrap();
+        session.set_timeout(1);
+        rt.block_on(session.close()).unwrap();
+        let mgr = SftpManager::global();
+        let spec = SftpTransferSpec {
+            pane_id: 42,
+            kind: SftpTransferKind::Upload,
+            local: std::env::current_exe().unwrap(),
+            remote: "/upload".into(),
+            recursive: false,
+        };
+        let id = mgr.start_transfer(target, spec).unwrap();
+        let job = mgr.jobs.lock().unwrap()[&id].clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while job.snapshot().state == SftpJobState::Running {
+            assert!(Instant::now() < deadline, "transfer did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(job.snapshot().state, SftpJobState::Error);
+        assert!(sshd.conn.is_alive());
+        assert!(sshd.conn.sftp.blocking_lock().is_none());
+        let next = rt.block_on(target.session()).unwrap();
+        assert!(!Arc::ptr_eq(&session, &next));
+        rt.block_on(invalidate_session(&sshd.conn, &session));
+        assert!(Arc::ptr_eq(&next, &rt.block_on(target.session()).unwrap()));
     }
 
     #[tokio::test]
