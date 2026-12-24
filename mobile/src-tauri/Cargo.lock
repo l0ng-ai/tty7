@@ -5820,6 +5820,7 @@ name = "tty7-mobile"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "block2",
  "iroh",
  "jni 0.21.1",
@@ -5840,7 +5841,7 @@ dependencies = [
 
 [[package]]
 name = "tty7-mobile-client"
-version = "26.9.4"
+version = "26.10.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -5852,7 +5853,7 @@ dependencies = [
 
 [[package]]
 name = "tty7-mobile-proto"
-version = "26.9.4"
+version = "26.10.0"
 dependencies = [
  "base64 0.22.1",
  "serde",

@@ -14,7 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import { impactFeedback, notificationFeedback, selectionFeedback } from "@tauri-apps/plugin-haptics";
 
 import * as api from "./api";
-import { MAX_UPLOAD } from "./api";
+import { android, MAX_UPLOAD } from "./api";
 import type {
   AgentStatus,
   AgentView,
@@ -34,8 +34,6 @@ import { MOUSE_LEFT, MOUSE_WHEEL_DOWN, MOUSE_WHEEL_UP, mouseReport } from "./mou
 import logoUrl from "./assets/logo.svg?url";
 
 const app = document.getElementById("app")!;
-
-const android = /Android/.test(navigator.userAgent);
 
 // The keyboard. The WebView runs edge to edge and is never resized for it
 // (lib.rs `edge_to_edge`): the keyboard simply covers the bottom of the page.
@@ -3381,7 +3379,7 @@ function terminalScreen(host: Host, place: Place, pane: PaneView, title: string,
           if (file.size > MAX_UPLOAD) {
             throw new Error(`${file.name} is ${Math.ceil(file.size / 2 ** 20)} MB; files up to ${MAX_UPLOAD / 2 ** 20} MB can be sent`);
           }
-          const path = await api.upload(host.id, null, file.name, new Uint8Array(await file.arrayBuffer()));
+          const path = await api.upload(host.id, null, file);
           const thumb = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
           attached.push({ path, name: baseName(path), thumb });
           added++;
