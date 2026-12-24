@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Shortcuts for the next and previous workspace** — ⌃⌘→ and ⌃⌘← on macOS,
+  Ctrl+Shift+PgDn and Ctrl+Shift+PgUp on Windows and Linux. They work like
+  ⌃⇥: keep the modifiers held to move along the list, and let go to open the
+  workspace you stopped on. The ones you pass are not opened, and the order is
+  the workspaces' numbers, so it does not change as you switch. Rebind them as
+  `NextWorkspace` and `PrevWorkspace`. At a prompt on macOS, ⌃⌘← and ⌃⌘→ used to
+  do the same as ⌘← and ⌘→, which still go to the start and end of the line
+  (#1384).
+
 - **Refresh in the Files header** — The Files tab's heading has a Refresh
   button, like the SFTP browser's, that re-reads every folder the tree is
   showing (#1244).

@@ -10152,6 +10152,12 @@ impl Render for Tty7App {
                 .on_action(cx.listener(|this, _: &ToggleSwitcher, window, cx| {
                     this.toggle_switcher(window, cx)
                 }))
+                .on_action(cx.listener(|this, _: &NextWorkspace, window, cx| {
+                    this.workspace_switch(true, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &PrevWorkspace, window, cx| {
+                    this.workspace_switch(false, window, cx)
+                }))
                 .on_action(cx.listener(|this, _: &StopWorkspace, window, cx| {
                     let id = this.workspace;
                     this.stop_workspace(id, window, cx);
