@@ -303,6 +303,13 @@ impl CLIAgent {
             CLIAgent::Goose => Some(format!(
                 "goose session{flags} --resume --fork --session-id {session_id}"
             )),
+            // Antigravity has no CLI `--fork` flag, so `tty7 agent-fork` calls
+            // `agy acp`'s `session/fork` and then execs `agy --conversation`.
+            CLIAgent::Antigravity => Some(if flags.is_empty() {
+                format!("tty7 agent-fork antigravity {session_id}")
+            } else {
+                format!("tty7 agent-fork antigravity {session_id} --{flags}")
+            }),
             _ => None,
         }
     }
@@ -322,7 +329,8 @@ impl CLIAgent {
             | CLIAgent::Goose
             | CLIAgent::QoderCLI
             | CLIAgent::QoderCLICn
-            | CLIAgent::CodeBuddy => Some("Fork Session"),
+            | CLIAgent::CodeBuddy
+            | CLIAgent::Antigravity => Some("Fork Session"),
             _ => None,
         }
     }
@@ -543,7 +551,7 @@ impl CLIAgent {
                 "--path",
             ],
             CLIAgent::Vibe => &["--resume", "--continue", "-c"],
-            CLIAgent::Antigravity => &["--conversation", "--continue", "-c"],
+            CLIAgent::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
             CLIAgent::OpenCode => &["--session", "-s", "--continue", "-c", "--fork"],
             CLIAgent::Codex => &["--last"],
             CLIAgent::TraeCode => &["--last", "--resume", "--session-id"],
@@ -2959,7 +2967,14 @@ mod tests {
             Some("amp threads fork T-abc")
         );
 
-        // Cursor and Antigravity fork only from inside a running TUI (`/fork`),
+        assert_eq!(
+            CLIAgent::Antigravity
+                .fork_command("a1b2c3d4", None)
+                .as_deref(),
+            Some("tty7 agent-fork antigravity a1b2c3d4")
+        );
+
+        // Cursor forks only from inside a running TUI (`/fork`),
         // which is not something a launch command line can reach.
         for agent in [
             CLIAgent::Gemini,
@@ -2969,7 +2984,6 @@ mod tests {
             CLIAgent::Auggie,
             CLIAgent::Hermes,
             CLIAgent::Vibe,
-            CLIAgent::Antigravity,
         ] {
             assert_eq!(
                 agent.fork_command("abc", None),
@@ -3004,6 +3018,7 @@ mod tests {
                 "codex accepted a non-token id: {id:?}"
             );
             assert_eq!(CLIAgent::Claude.fork_command(id, None), None);
+            assert_eq!(CLIAgent::Antigravity.fork_command(id, None), None);
         }
     }
 
@@ -3060,6 +3075,27 @@ mod tests {
                 .as_deref(),
             Some("opencode --session s-2 --fork")
         );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .fork_command("id-1", Some(&argv(&["agy", "--model", "pro"])))
+                .as_deref(),
+            Some("tty7 agent-fork antigravity id-1 -- --model pro")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .fork_command(
+                    "new",
+                    Some(&argv(&["agy", "--conversation", "old", "--sandbox"]))
+                )
+                .as_deref(),
+            Some("tty7 agent-fork antigravity new -- --sandbox")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .fork_command("new", Some(&argv(&["agy", "-r", "old", "--mode", "plan"])))
+                .as_deref(),
+            Some("tty7 agent-fork antigravity new -- --mode plan")
+        );
 
         assert_eq!(
             CLIAgent::Codex
@@ -3084,6 +3120,12 @@ mod tests {
                 )
                 .as_deref(),
             Some("opencode --session s-2")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .resume_command("new", Some(&argv(&["agy", "--resume", "old", "--sandbox"])))
+                .as_deref(),
+            Some("agy --sandbox --conversation new")
         );
     }
 

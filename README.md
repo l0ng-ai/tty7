@@ -93,7 +93,7 @@ own history files and listed in Search Everywhere, where <kbd>⏎</kbd> resumes 
 | **Kimi Code** | ✓ | ✓ | | ✓ |
 | **Pi** | ✓ | ✓ | | ✓ |
 | **Crush** | ✓ | ✓ | |  |
-| **Antigravity** | ✓ | ✓ | |  |
+| **Antigravity** | ✓ | ✓ | ✓ |  |
 | **Cursor** | ✓ | ✓ | | ✓ |
 | **Empryo** | ✓ | ✓ | |  |
 | **Muse Code** | ✓ | ✓ | |  |
