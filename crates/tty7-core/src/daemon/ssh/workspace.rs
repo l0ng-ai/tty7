@@ -2,7 +2,7 @@ use crate::core::session::WorkspaceId;
 use crate::daemon::protocol::{DaemonMsg, WorkspaceOp, WorkspaceRequest};
 
 use super::SshManager;
-use super::sftp::SftpManager;
+use super::sftp::{SftpManager, SftpTarget};
 
 pub fn job_key(workspace: WorkspaceId) -> u64 {
     workspace.element_key() | (1 << 63)
@@ -18,6 +18,7 @@ pub fn handle(req: &WorkspaceRequest) -> DaemonMsg {
     };
     let ws = req.workspace;
     let view = req.view_pane;
+    let sftp = SftpTarget::new(&conn, &req.spec);
 
     match &req.op {
         WorkspaceOp::EnsureLoopback {
@@ -45,15 +46,15 @@ pub fn handle(req: &WorkspaceRequest) -> DaemonMsg {
             mgr.teardown_workspace_forwards(ws);
             DaemonMsg::ForwardList(mgr.list_workspace_forwards(ws, view))
         }
-        WorkspaceOp::SftpList { path } => match SftpManager::global().list(&conn, path) {
+        WorkspaceOp::SftpList { path } => match SftpManager::global().list(sftp, path) {
             Ok(entries) => DaemonMsg::SftpEntries(entries),
             Err(e) => DaemonMsg::Error(e),
         },
-        WorkspaceOp::SftpOp { op } => DaemonMsg::SftpOpResult(SftpManager::global().op(&conn, op)),
+        WorkspaceOp::SftpOp { op } => DaemonMsg::SftpOpResult(SftpManager::global().op(sftp, op)),
         WorkspaceOp::SftpTransferStart { spec } => {
             let mut spec = spec.clone();
             spec.pane_id = job_key(ws);
-            match SftpManager::global().start_transfer(&conn, spec) {
+            match SftpManager::global().start_transfer(sftp, spec) {
                 Ok(job_id) => DaemonMsg::SftpTransferStarted { job_id },
                 Err(e) => DaemonMsg::Error(e),
             }
@@ -66,7 +67,46 @@ pub fn handle(req: &WorkspaceRequest) -> DaemonMsg {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{Exec, FakeSshd};
     use super::*;
+    use crate::daemon::protocol::{SftpOp, SftpOpResult};
+
+    #[test]
+    fn paste_can_stage_files_when_the_first_connection_has_no_sessions_left() {
+        let mgr = SshManager::global();
+        let (sshd, _pane) = mgr.handle().block_on(async {
+            let sshd = FakeSshd::connect(Exec::Hangs, Some(1)).await;
+            let pane = sshd.conn.open_session_channel().await.unwrap();
+            let slot = mgr
+                .conns
+                .lock()
+                .unwrap()
+                .entry(sshd.conn.key().clone())
+                .or_default()
+                .clone();
+            slot.lock().await.add(&sshd.conn);
+            (sshd, pane)
+        });
+        for path in ["paste-1", "paste-2"] {
+            let req = WorkspaceRequest {
+                workspace: WorkspaceId::new(),
+                spec: Box::new(sshd.spec.clone()),
+                view_pane: 3,
+                op: WorkspaceOp::SftpOp {
+                    op: SftpOp::Mkdir { path: path.into() },
+                },
+            };
+            let reply = handle(&req);
+            assert!(
+                matches!(reply, DaemonMsg::SftpOpResult(SftpOpResult::Done)),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(sshd.refused(), 1, "the second paste reuses SFTP");
+        assert_eq!(sshd.second_opened(), 1);
+        assert!(sshd.conn.is_alive());
+        assert_eq!(sshd.closed(), 0);
+    }
 
     #[test]
     fn job_key_is_stable_distinct_and_out_of_pane_range() {

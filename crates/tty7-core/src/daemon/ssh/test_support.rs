@@ -2,9 +2,9 @@
 //!
 //! The install layer's fake answers `RemoteOps` calls without a wire, so
 //! whether the channels behind those calls are ever closed — what sshd's
-//! `MaxSessions` counts — was outside every test. This server takes one
-//! connection, accepts session channels up to a limit, answers `exec` the way
-//! the test asks, and counts what the client opened and closed.
+//! `MaxSessions` counts — was outside every test. This server takes an
+//! initial connection and one optional retry, with independent session
+//! limits, and counts what the client opened and closed.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -193,12 +193,28 @@ impl russh_sftp::server::Handler for SftpServer {
     fn unimplemented(&self) -> Self::Error {
         russh_sftp::protocol::StatusCode::OpUnsupported
     }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        _path: String,
+        _attrs: russh_sftp::protocol::FileAttributes,
+    ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        Ok(russh_sftp::protocol::Status {
+            id,
+            status_code: russh_sftp::protocol::StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
 }
 
 /// One connection to a server in this process, and what the server counted.
 pub(crate) struct FakeSshd {
     pub(crate) conn: Arc<SshConnection>,
+    pub(crate) spec: NativeSshSpec,
     counts: Arc<Counts>,
+    second: Arc<Counts>,
 }
 
 impl FakeSshd {
@@ -234,20 +250,28 @@ impl FakeSshd {
         config
             .keys
             .push(PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])));
-        let handler = Sshd {
-            exec,
-            subsystem,
-            channels: HashMap::new(),
-            max_sessions,
-            counts: Arc::clone(&counts),
-            unanswered: unanswering.then(Vec::new),
-        };
+        let second = Arc::<Counts>::default();
+        let connections = [counts.clone(), second.clone()];
         tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.expect("accept the test client");
-            let running = server::run_stream(Arc::new(config), socket, handler)
-                .await
-                .expect("server handshake");
-            let _ = running.await;
+            let config = Arc::new(config);
+            for counts in connections {
+                let (socket, _) = listener.accept().await.expect("accept the test client");
+                let handler = Sshd {
+                    exec,
+                    subsystem,
+                    channels: HashMap::new(),
+                    max_sessions,
+                    counts,
+                    unanswered: unanswering.then(Vec::new),
+                };
+                let config = config.clone();
+                tokio::spawn(async move {
+                    let running = server::run_stream(config, socket, handler)
+                        .await
+                        .expect("server handshake");
+                    let _ = running.await;
+                });
+            }
         });
 
         let spec = spec_for(addr.port());
@@ -270,7 +294,20 @@ impl FakeSshd {
             .expect("auth round trip");
         assert!(auth.success(), "the fake accepts everyone");
         let conn = SshConnection::new(handle, ConnectionKey::from_spec(&spec), remote_forwards);
-        FakeSshd { conn, counts }
+        FakeSshd {
+            conn,
+            spec,
+            counts,
+            second,
+        }
+    }
+
+    pub(crate) fn second_opened(&self) -> usize {
+        self.second.opened.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn second_refused(&self) -> usize {
+        self.second.refused.load(Ordering::SeqCst)
     }
 
     /// Session channels the server accepted.

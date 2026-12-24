@@ -5,8 +5,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 use crate::daemon::pane::DaemonPane;
-use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, RemoteKind};
+use crate::daemon::protocol::{
+    ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, NativeSshSpec, RemoteKind,
+};
 use crate::daemon::ssh::SshConnection;
+use crate::daemon::ssh::sftp::{SftpManager, SftpTarget};
 use crate::daemon::transport::{self, Stream};
 
 struct Registry {
@@ -357,14 +360,14 @@ fn hibernate_pane(registry: &Registry, pane_id: u64) {
     pane.kill();
 }
 
-fn ssh_connection_for(
+fn sftp_connection_for(
     registry: &Registry,
     pane_id: u64,
-) -> Result<Arc<crate::daemon::ssh::SshConnection>, String> {
+) -> Result<(Arc<SshConnection>, Arc<NativeSshSpec>), String> {
     let pane = registry
         .get(pane_id)
         .ok_or_else(|| format!("no such pane {pane_id}"))?;
-    pane.ssh_connection().ok_or_else(|| {
+    pane.sftp_connection().ok_or_else(|| {
         "pane has no native SSH connection (SFTP needs a native-SSH pane)".to_string()
     })
 }
@@ -1132,9 +1135,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
 
         ClientMsg::SftpList { pane_id, path } => {
             let mut w = write_stream;
-            match ssh_connection_for(&registry, pane_id) {
-                Ok(conn) => {
-                    match crate::daemon::ssh::sftp::SftpManager::global().list(&conn, &path) {
+            match sftp_connection_for(&registry, pane_id) {
+                Ok((conn, spec)) => {
+                    match SftpManager::global().list(SftpTarget::new(&conn, &spec), &path) {
                         Ok(entries) => DaemonMsg::SftpEntries(entries).encode(&mut w)?,
                         Err(e) => DaemonMsg::Error(e).encode(&mut w)?,
                     }
@@ -1159,9 +1162,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
 
         ClientMsg::SftpOp { pane_id, op } => {
             let mut w = write_stream;
-            match ssh_connection_for(&registry, pane_id) {
-                Ok(conn) => {
-                    let result = crate::daemon::ssh::sftp::SftpManager::global().op(&conn, &op);
+            match sftp_connection_for(&registry, pane_id) {
+                Ok((conn, spec)) => {
+                    let result = SftpManager::global().op(SftpTarget::new(&conn, &spec), &op);
                     DaemonMsg::SftpOpResult(result).encode(&mut w)?;
                 }
                 Err(e) => DaemonMsg::Error(e).encode(&mut w)?,
@@ -1171,11 +1174,9 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
 
         ClientMsg::SftpTransferStart(spec) => {
             let mut w = write_stream;
-            match ssh_connection_for(&registry, spec.pane_id) {
-                Ok(conn) => {
-                    match crate::daemon::ssh::sftp::SftpManager::global()
-                        .start_transfer(&conn, spec)
-                    {
+            match sftp_connection_for(&registry, spec.pane_id) {
+                Ok((conn, ssh)) => {
+                    match SftpManager::global().start_transfer(SftpTarget::new(&conn, &ssh), spec) {
                         Ok(job_id) => DaemonMsg::SftpTransferStarted { job_id }.encode(&mut w)?,
                         Err(e) => DaemonMsg::Error(e).encode(&mut w)?,
                     }

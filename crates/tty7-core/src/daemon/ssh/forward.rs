@@ -1110,9 +1110,11 @@ impl SshManager {
     pub fn existing_connection(&self, spec: &NativeSshSpec) -> Option<Arc<SshConnection>> {
         let key = ConnectionKey::from_spec(spec);
         let slot = self.conns.lock().unwrap().get(&key).cloned()?;
-        let guard = slot.try_lock().ok()?;
-        // Any live one: a forward rides a tcpip channel, which the server's
-        // session limit does not count.
+        // A parallel SFTP open may be dialling another connection under
+        // this lock. The workspace is still connected while that happens.
+        let guard = slot.blocking_lock();
+        // Keep the oldest live connection as the workspace's SFTP cache
+        // owner. A forward can also use it at the session limit.
         guard.live().next()
     }
 
