@@ -62,6 +62,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **⌘W on an empty window closes it** — Closing the last tab still leaves the
+  window on the home page, but pressing ⌘W again there now closes the window.
+  It used to do nothing. Unlike the window's close button, it keeps the
+  workspace: closing an empty window that way deletes the workspace, and one
+  press too many shouldn't take its name and closed tabs with it. Holding ⌘W
+  to clear the tabs stops at the home page; only a fresh press closes the
+  window. Ctrl+Shift+W does the same on Windows and Linux (#1386).
+
 - **After a reconnect, the tab on screen comes back first** — Reconnecting to
   a machine replays every pane's history over the one link, and every pane
   used to ask at once, so the pane you were looking at got a thirtieth of the

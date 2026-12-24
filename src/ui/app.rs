@@ -1056,6 +1056,10 @@ pub struct Tty7App {
     /// home page is otherwise perfectly still: it cost more than a live
     /// terminal did, on a window with nothing open in it.
     pub(crate) home_cursor_on: bool,
+    /// A ⌘W on the home page that will close the window on the next tick,
+    /// unless the key event behind it turns out to be a held key's repeat.
+    /// See [`Self::close_active`].
+    home_close_pending: bool,
     /// The blink phase of a working agent's status dot. Driven by the same
     /// half-second tick as the home cursor, and only while some tab has an
     /// agent at work — two repaints a second, not an animation's sixty.
@@ -1770,6 +1774,7 @@ impl Tty7App {
             record_gen: 0,
             home_focus: cx.focus_handle(),
             home_cursor_on: true,
+            home_close_pending: false,
             working_dot_on: true,
             shells: ShellInventory::default(),
             shells_host: HostId::LOCAL,
@@ -1941,7 +1946,7 @@ impl Tty7App {
                 return false;
             }
             app.update(cx, |app, cx| {
-                app.prepare_window_close(cx);
+                app.prepare_window_close(false, cx);
                 app.lsp_window_closed(cx);
             });
             true
@@ -1974,10 +1979,13 @@ impl Tty7App {
         crate::ui::tree_sync::sync_window(self, cx);
     }
 
-    pub(crate) fn detach_workspace(&self, cx: &mut App) {
+    /// `keep_workspace` closes the window and leaves its workspace in the list
+    /// even when it is empty, where the close button would delete it.
+    pub(crate) fn detach_workspace(&self, keep_workspace: bool, cx: &mut App) {
         self.save_session(cx);
         let answered = WorkspaceStore::machine_is_connected(cx, self.workspace);
-        if self.tabs.is_empty()
+        if !keep_workspace
+            && self.tabs.is_empty()
             && answered
             && crate::ui::tree_sync::workspace_is_disposable(cx, self.workspace)
         {
@@ -2009,9 +2017,9 @@ impl Tty7App {
         crate::ui::windows::open(cx, None);
     }
 
-    fn prepare_window_close(&self, cx: &mut App) {
+    fn prepare_window_close(&self, keep_workspace: bool, cx: &mut App) {
         let last_window = crate::ui::windows::WindowRegistry::count(cx) <= 1;
-        self.detach_workspace(cx);
+        self.detach_workspace(keep_workspace, cx);
         if last_window {
             // With a tray icon, closing the last window retires to the
             // tray: the daemon stays reachable (show / quit-and-stop)
@@ -2035,6 +2043,24 @@ impl Tty7App {
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_window_inner(false, window, cx);
+    }
+
+    /// The window close ⌘W makes on the home page. It is the close button's
+    /// close, except that the workspace stays: an empty workspace is deleted
+    /// when its window is closed, and a key held down to clear the tabs, or
+    /// one press too many, must not take its name and its closed-tab history
+    /// with it.
+    fn close_window_keeping_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_window_inner(true, window, cx);
+    }
+
+    fn close_window_inner(
+        &mut self,
+        keep_workspace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let unsaved = self.editor_unsaved();
         if self.editor_guard_unsaved(
             unsaved,
@@ -2044,9 +2070,40 @@ impl Tty7App {
         ) {
             return;
         }
-        self.prepare_window_close(cx);
+        self.prepare_window_close(keep_workspace, cx);
         self.lsp_window_closed(cx);
         window.remove_window();
+    }
+
+    /// `CloseActiveTab`: the focused editor file, else the focused pane, and
+    /// on the home page, with no tab left, the window.
+    ///
+    /// The window only goes on a fresh press. A held ⌘W repeats, and one held
+    /// to clear the tabs must stop at the home page rather than run on into
+    /// the window. Whether a key is held is on its `KeyDownEvent`, but gpui
+    /// runs the binding's action before any key listener sees that event. So
+    /// on the home page the action lets the event go on to the
+    /// `capture_key_down` in `render`, which calls the close off for a repeat,
+    /// and closes on the next tick if nothing did. A dispatch with no key
+    /// behind it — the menu item — has nothing to call it off and closes.
+    fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_close_active_if_focused(window, cx) {
+            return;
+        }
+        if !self.tabs.is_empty() {
+            self.close_pane(window, cx);
+            return;
+        }
+        self.home_close_pending = true;
+        cx.propagate();
+        let app = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = app.update(cx, |this, cx| {
+                if std::mem::take(&mut this.home_close_pending) && this.tabs.is_empty() {
+                    this.close_window_keeping_workspace(window, cx);
+                }
+            });
+        });
     }
 
     /// The window close a question about unsaved files was holding up.
@@ -7029,6 +7086,8 @@ impl Tty7App {
             CloseWindow => self.close_window(window, cx),
             SplitRight => self.split(Axis::Horizontal, window, cx),
             SplitDown => self.split(Axis::Vertical, window, cx),
+            // No key behind a palette pick, so no repeat to wait out.
+            ClosePane if self.tabs.is_empty() => self.close_window_keeping_workspace(window, cx),
             ClosePane => self.close_pane(window, cx),
             NextPane => self.cycle_pane(true, window, cx),
             PrevPane => self.cycle_pane(false, window, cx),
@@ -10052,6 +10111,13 @@ impl Render for Tty7App {
                 .bg(window_bg)
                 .text_color(cx.theme().foreground)
                 .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+                // The other half of ⌘W on the home page: see `close_active`.
+                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if this.home_close_pending {
+                        this.home_close_pending = !event.is_held;
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
                 .on_action(cx.listener(|this, _: &SelectWorkspace1, window, cx| {
                     this.select_workspace_slot(0, window, cx)
@@ -10103,11 +10169,11 @@ impl Render for Tty7App {
                 .on_action(
                     cx.listener(|this, _: &CloseWindow, window, cx| this.close_window(window, cx)),
                 )
-                .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
-                    if !this.editor_close_active_if_focused(window, cx) {
-                        this.close_pane(window, cx)
-                    }
-                }))
+                .on_action(
+                    cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                        this.close_active(window, cx)
+                    }),
+                )
                 .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                     this.split(Axis::Horizontal, window, cx)
                 }))
@@ -14411,7 +14477,7 @@ mod unfocused_shortcut_tests {
 
 #[cfg(test)]
 mod close_window_action_tests {
-    use crate::core::actions::CloseWindow;
+    use crate::core::actions::{CloseActiveTab, CloseWindow};
     use crate::core::config::Config;
     use crate::core::session::Session;
     use crate::ui::app::Tty7App;
@@ -14486,6 +14552,188 @@ mod close_window_action_tests {
             "the close has to run the same cleanup the red button runs, \
              which is what takes the window out of the registry"
         );
+    }
+
+    /// A window carrying `tabs` quiet tabs, registered the way an opened
+    /// window registers itself, so its close shows up in the registry.
+    fn registered_window(
+        cx: &mut TestAppContext,
+        tabs: usize,
+    ) -> (
+        gpui::Entity<Tty7App>,
+        VisualTestContext,
+        Vec<crate::daemon::transport::Stream>,
+    ) {
+        let (app, mut vcx, streams) = crate::ui::app::test_window::harness_with_tabs(cx, tabs);
+        let weak = app.downgrade();
+        vcx.update(|window, cx| {
+            WindowRegistry::init(cx);
+            let workspace = app.read(cx).workspace;
+            WindowRegistry::register(cx, workspace, window.window_handle(), weak);
+        });
+        app.update_in(&mut vcx, |app, window, cx| app.focus_active(window, cx));
+        vcx.run_until_parked();
+        (app, vcx, streams)
+    }
+
+    /// The chord `CloseActiveTab` ships on here.
+    fn close_chord() -> &'static str {
+        match cfg!(target_os = "macos") {
+            true => "cmd-w",
+            false => "ctrl-shift-w",
+        }
+    }
+
+    fn window_is_open(cx: &mut TestAppContext) -> bool {
+        !cx.update(|cx| cx.windows().is_empty())
+    }
+
+    /// ⌘W on the home page closes the window. It used to be a dead press:
+    /// with no tab there was no pane for `close_pane` to find, so the only
+    /// ways out were the close button, ⌘⇧W or the menu.
+    #[gpui::test]
+    fn close_on_the_home_page_closes_the_window(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = registered_window(cx, 0);
+        assert!(app.read_with(&vcx, |app, _| app.tabs.is_empty()));
+
+        vcx.simulate_keystrokes(close_chord());
+        vcx.run_until_parked();
+        drop(vcx);
+
+        assert!(
+            !window_is_open(cx),
+            "with no tab left, the close chord has to close the window"
+        );
+        assert!(
+            cx.update(|cx| WindowRegistry::open_windows(cx).is_empty()),
+            "and close it the way the close button does, registration and all"
+        );
+    }
+
+    /// The window waits for the home page: ⌘W on the last tab closes the tab
+    /// and leaves the window up, and only the next ⌘W closes the window.
+    #[gpui::test]
+    fn closing_the_last_tab_leaves_the_window_for_the_next_close(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = registered_window(cx, 1);
+
+        vcx.simulate_keystrokes(close_chord());
+        vcx.run_until_parked();
+        assert!(
+            app.read_with(&vcx, |app, _| app.tabs.is_empty()),
+            "the first close takes the tab"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| WindowRegistry::count(cx)),
+            1,
+            "and leaves the window on the home page"
+        );
+
+        vcx.simulate_keystrokes(close_chord());
+        vcx.run_until_parked();
+        drop(vcx);
+        assert!(!window_is_open(cx), "the next close takes the window");
+    }
+
+    /// A held ⌘W clears the tabs and stops at the home page. Its repeats
+    /// arrive as key presses marked held, and none of them may close the
+    /// window; letting go and pressing again does.
+    #[gpui::test]
+    fn a_held_close_stops_at_the_home_page(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = registered_window(cx, 2);
+        let press = |vcx: &mut VisualTestContext, is_held: bool| {
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(close_chord()).unwrap(),
+                is_held,
+                prefer_character_input: false,
+            });
+            vcx.run_until_parked();
+        };
+
+        press(&mut vcx, false);
+        for _ in 0..4 {
+            press(&mut vcx, true);
+        }
+        assert!(
+            app.read_with(&vcx, |app, _| app.tabs.is_empty()),
+            "the repeats still close the tabs"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| WindowRegistry::count(cx)),
+            1,
+            "but none of them closes the window"
+        );
+
+        press(&mut vcx, false);
+        drop(vcx);
+        assert!(!window_is_open(cx), "a fresh press does");
+    }
+
+    /// The menu item dispatches the action with no key behind it, so there is
+    /// no repeat to wait for and it closes straight away.
+    #[gpui::test]
+    fn a_close_with_no_key_behind_it_closes_the_window(cx: &mut TestAppContext) {
+        let (_app, mut vcx, _streams) = registered_window(cx, 0);
+        vcx.dispatch_action(CloseActiveTab);
+        vcx.run_until_parked();
+        drop(vcx);
+        assert!(!window_is_open(cx));
+    }
+
+    /// Closes an empty window whose machine agrees the workspace holds
+    /// nothing, the one state in which a window close deletes its workspace,
+    /// and says whether the workspace survived.
+    fn workspace_survives(
+        cx: &mut TestAppContext,
+        close: impl FnOnce(&mut VisualTestContext),
+    ) -> bool {
+        let (app, mut vcx, _streams) = registered_window(cx, 0);
+        let workspace = app.read_with(&vcx, |app, _| app.workspace);
+        vcx.update(|_, cx| {
+            use crate::core::session::{WindowView, WindowViews, WorkspaceStore};
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![WindowView {
+                        id: workspace,
+                        open: true,
+                        ..Default::default()
+                    }],
+                    active: Some(workspace),
+                },
+            );
+            crate::ui::tree_sync::prime_for_test(cx, workspace, Vec::new());
+            assert!(crate::ui::tree_sync::workspace_is_disposable(cx, workspace));
+            assert!(
+                crate::core::session::WorkspaceStore::all(cx)
+                    .get(workspace)
+                    .is_some()
+            );
+        });
+        close(&mut vcx);
+        vcx.run_until_parked();
+        drop(vcx);
+        assert!(!window_is_open(cx));
+        cx.update(|cx| {
+            crate::core::session::WorkspaceStore::all(cx)
+                .get(workspace)
+                .is_some()
+        })
+    }
+
+    /// ⌘W on the home page keeps the workspace. Closing an empty window
+    /// deletes it — its name and its closed-tab history — and a press too
+    /// many must not do that.
+    #[gpui::test]
+    fn the_home_page_close_keeps_the_workspace(cx: &mut TestAppContext) {
+        assert!(workspace_survives(cx, |vcx| vcx.simulate_keystrokes(close_chord())));
+    }
+
+    /// The close button, and `CloseWindow` with it, still deletes the empty
+    /// workspace. It is also what shows the test above is not passing for
+    /// want of a workspace that could be deleted at all.
+    #[gpui::test]
+    fn the_close_button_still_deletes_an_empty_workspace(cx: &mut TestAppContext) {
+        assert!(!workspace_survives(cx, |vcx| vcx.dispatch_action(CloseWindow)));
     }
 }
 
