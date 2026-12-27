@@ -99,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Claude Code keeps its blue dot through compaction** — When Claude Code
+  compacts its context mid-turn, the pane and `tty7 agents` now keep showing
+  it as working until the turn ends or Claude needs input (#1393).
+
 - **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
   Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
   selected it kept the chord, so a full-screen program that keeps its own
