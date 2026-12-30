@@ -91,12 +91,21 @@ fn effective_agent(agent: &str, ran_by_grok: bool) -> &str {
 use crate::core::pending_prompt::QUESTION_TOOLS;
 
 fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<&'a str> {
-    // `tool-start` is not an event of its own: it fires before every tool
-    // call, and only the ones that ask the user something change the status.
     if event == "tool-start" {
         let payload = serde_json::from_str::<serde_json::Value>(stdin_json).ok()?;
         let tool = payload.get("tool_name").and_then(|t| t.as_str())?;
-        return QUESTION_TOOLS.contains(&tool).then_some("question-asked");
+        if QUESTION_TOOLS.contains(&tool) {
+            return Some("question-asked");
+        }
+        // A /goal check can send Claude back to work after Stop without
+        // another UserPromptSubmit. Only the main session can resume itself.
+        return (agent == "claude"
+            && !tool.trim().is_empty()
+            && payload["session_id"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            && !is_claude_subagent(&payload))
+        .then_some("tool-start");
     }
     // Antigravity has no turn-start event, only `PreInvocation` before every
     // model call. The first call of a turn starts it; later ones are the same
@@ -148,6 +157,10 @@ fn build_hook_sequence(agent: &str, event: &str, stdin_json: &str) -> Vec<u8> {
 /// notification the daemon's reader looks for.
 fn hook_sequence(body: &str) -> Vec<u8> {
     format!("\x1b]777;notify;{AGENT_EVENT_SENTINEL};{body}\x07").into_bytes()
+}
+
+fn is_claude_subagent(payload: &serde_json::Value) -> bool {
+    payload["agent_id"].as_str().is_some_and(|v| !v.is_empty())
 }
 
 /// The report itself, as JSON — see `cli_agent::parse_agent_event_body`.
@@ -206,12 +219,7 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     // the subagent's own (its worktree). The pane follows the main session, so
     // those are left out: parallel subagents would otherwise take turns
     // rewriting the pane's directory.
-    if agent == "claude"
-        && payload
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| !v.is_empty())
-    {
+    if agent == "claude" && is_claude_subagent(&payload) {
         body.as_object_mut().map(|o| o.remove("cwd"));
     } else if body.get("cwd").is_none()
         && let Some(root) = payload
@@ -226,6 +234,15 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     }
     if agent == "claude" {
         claude_readout(event, &payload, &mut body);
+        // Keep the Stop readout, but do not announce completion while
+        // Claude reports in-flight work. Never forward task contents.
+        if event == "stop"
+            && payload["background_tasks"]
+                .as_array()
+                .is_some_and(|tasks| !tasks.is_empty())
+        {
+            body["event"] = "background-work".into();
+        }
     }
     if let Some(prompt) =
         crate::core::pending_prompt::from_hook_payload(event, &payload, fresh_prompt_id)
@@ -1341,8 +1358,8 @@ const OWNED_FILE_STEM_JS: &str = "tty7.js";
 /// `PermissionRequest` fires the moment the permission dialog opens; the
 /// `Notification` that also reports it can trail by seconds, and stays as the
 /// fallback for older Claude builds that do not know the event. A hook that
-/// prints nothing leaves the decision to the dialog. `PreToolUse` is there for
-/// `AskUserQuestion` alone (see [`QUESTION_TOOLS`]).
+/// prints nothing leaves the decision to the dialog. `PreToolUse` reports
+/// questions and detects work resuming after a Stop.
 const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session-start"),
     ("UserPromptSubmit", "prompt-submit"),
@@ -3093,7 +3110,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_start_only_speaks_for_question_tools() {
+    fn tool_start_recognizes_questions_and_ignores_unidentified_tools() {
         for (agent, tool) in [
             ("claude", "AskUserQuestion"),
             ("codex", "request_user_input"),
@@ -3117,6 +3134,68 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn claude_stops_with_background_work_do_not_finish_the_session() {
+        use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+
+        let mut state = AgentSessionState::default();
+        state.apply_event(&round_trip("claude", "prompt-submit", "{}"));
+        let busy = r#"{"background_tasks":[{"id":"b1","type":"local_bash"}],"model":"opus"}"#;
+        state.apply_event(&round_trip("claude", "stop", busy));
+        assert_eq!(state.status, AgentStatus::Working);
+        assert_eq!(state.turns, 0);
+        assert_eq!(state.readout.model.as_deref(), Some("opus"));
+        state.apply_event(&round_trip("claude", "stop", r#"{"background_tasks":[]}"#));
+        assert_eq!(state.status, AgentStatus::Done);
+        assert_eq!(state.turns, 1);
+
+        for (agent, input) in [
+            ("codex", busy),
+            ("claude", "{}"),
+            ("claude", r#"{"background_tasks":false}"#),
+            ("claude", r#"{"session_crons":[{}]}"#),
+        ] {
+            state.apply_event(&round_trip(agent, "prompt-submit", "{}"));
+            state.apply_event(&round_trip(agent, "stop", input));
+            assert_eq!(state.status, AgentStatus::Done);
+        }
+    }
+
+    #[test]
+    fn a_new_claude_tool_after_stop_resumes_only_its_own_session() {
+        use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+
+        let mut state = AgentSessionState::default();
+        let tool = r#"{"session_id":"s","tool_name":"Bash"}"#;
+        state.apply_event(&round_trip(
+            "claude",
+            "stop",
+            r#"{"session_id":"s","message":"done"}"#,
+        ));
+        state.apply_event(&round_trip("claude", "tool-complete", tool));
+        assert_eq!(state.status, AgentStatus::Done, "late completion");
+        assert_eq!(effective_event("codex", "tool-start", tool), None);
+        let sub = r#"{"session_id":"s","tool_name":"Bash","agent_id":"child"}"#;
+        assert_eq!(effective_event("claude", "tool-start", sub), None);
+
+        let start = |input| {
+            let event = effective_event("claude", "tool-start", input).unwrap();
+            round_trip("claude", event, input)
+        };
+        let done = state.clone();
+        state.apply_event(&start(r#"{"session_id":"old","tool_name":"Bash"}"#));
+        assert_eq!(state, done);
+        state.apply_event(&start(tool));
+        assert_eq!(state.status, AgentStatus::Working);
+        assert_eq!(state.message, None);
+        assert_eq!(state.turns, 1);
+        assert_eq!(state.activity, 1);
+        state.apply_event(&round_trip("claude", "permission-request", tool));
+        let waiting = state.clone();
+        state.apply_event(&start(tool));
+        assert_eq!(state, waiting);
     }
 
     /// What the agent asks rides the event from the hook's stdin to the
@@ -3234,11 +3313,9 @@ mod tests {
             .chain(CURSOR_HOOK_EVENTS)
             .map(|(_, e)| *e)
             .chain(GROK_HOOK_EVENTS.iter().map(|(_, e, _)| *e))
-            // Never sent as itself: `effective_event` turns it into a real
-            // kind or drops it (`tool_start_only_speaks_for_question_tools`).
-            .filter(|e| *e != "tool-start")
             .collect();
         events.extend([
+            "background-work",
             "prompt-submit",
             "permission-request",
             "stop",
