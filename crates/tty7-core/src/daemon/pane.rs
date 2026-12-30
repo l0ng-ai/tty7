@@ -1161,6 +1161,7 @@ struct PtyParts {
 struct NativeSshBackend {
     handle: Arc<crate::daemon::ssh::SshSessionHandle>,
     connection: crate::daemon::ssh::SharedConnection,
+    spec: Weak<NativeSshSpec>,
 }
 
 pub struct DaemonPane {
@@ -2158,6 +2159,7 @@ impl DaemonPane {
         on_dead: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         let allow_remote_clipboard_write = spec.remote_clipboard_write;
+        let spec: Arc<NativeSshSpec> = spec.into();
         let bridge = crate::daemon::ssh::session::make_bridge();
         let reader_handle: Box<dyn Read + Send> = Box::new(bridge.reader);
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
@@ -2228,6 +2230,7 @@ impl DaemonPane {
             backend: PaneBackend::NativeSsh(NativeSshBackend {
                 handle: bridge.handle,
                 connection: connection.clone(),
+                spec: Arc::downgrade(&spec),
             }),
             writer: writer.clone(),
             shutting_down: shutting_down.clone(),
@@ -2274,6 +2277,15 @@ impl DaemonPane {
         if let Some(broker) = &self.broker {
             broker.deliver(request_id, response);
         }
+    }
+
+    pub(super) fn sftp_connection(
+        &self,
+    ) -> Option<(Arc<crate::daemon::ssh::SshConnection>, Arc<NativeSshSpec>)> {
+        let PaneBackend::NativeSsh(backend) = &self.backend else {
+            return None;
+        };
+        Some((self.ssh_connection()?, backend.spec.upgrade()?))
     }
 
     #[allow(dead_code)]
