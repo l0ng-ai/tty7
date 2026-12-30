@@ -16,7 +16,21 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{Pixels, Point, Size, point, px, size};
-use gpui_component::scroll::ScrollbarHandle;
+use gpui_component::scroll::{ScrollbarHandle, ScrollbarShow};
+
+/// The show mode a pane's bar runs with, from the platform's answer to
+/// "should scrollbars auto-hide?" (issue #1397). macOS reads
+/// `NSScroller.preferredScrollerStyle` per call and Windows per
+/// `UISettings.AutoHideScrollBars`, so whoever asks every render follows the
+/// System Settings toggle without a restart; with "Show scroll bars: Always"
+/// neither ever says yes, and the bar the pane draws stops fading out.
+pub(crate) fn scroller_style(auto_hide_scrollbars: bool) -> ScrollbarShow {
+    if auto_hide_scrollbars {
+        ScrollbarShow::Scrolling
+    } else {
+        ScrollbarShow::Always
+    }
+}
 
 /// Where the grid stood the last time the pane reported in.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -208,6 +222,20 @@ mod tests {
         // Half a row's worth of travel, which rounds back to where it was.
         handle.set_offset(point(px(0.), px(-604.)));
         assert_eq!(handle.take_pending(), None);
+    }
+
+    #[test]
+    fn the_system_chooses_between_a_pinned_bar_and_a_fading_one() {
+        assert_eq!(
+            scroller_style(false),
+            ScrollbarShow::Always,
+            "show scroll bars: always keeps the thumb where a pointer can reach it"
+        );
+        assert_eq!(
+            scroller_style(true),
+            ScrollbarShow::Scrolling,
+            "auto-hide keeps the overlay behaviour every other list in the app has"
+        );
     }
 
     #[test]

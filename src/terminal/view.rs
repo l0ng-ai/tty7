@@ -21,7 +21,7 @@ use super::highlight::{self, TokenKind};
 use super::hold::{GapHold, Verdict};
 use super::remote::RemoteTerminal;
 use super::reverse_search::{self, ReverseSearch};
-use super::scrollbar::{GridScroll, TerminalScrollHandle};
+use super::scrollbar::{GridScroll, TerminalScrollHandle, scroller_style};
 use super::search::{LinkTarget, SearchState};
 use super::typeahead::{RawInput, Typeahead};
 use crate::core::actions::{
@@ -6746,18 +6746,18 @@ impl TerminalView {
     /// The track is inset to the rows themselves — [`GRID_PAD_Y`] is padding
     /// the grid never scrolls through, and counting it would leave the thumb
     /// short of the ends by that much.
-    fn render_scrollbar(&self) -> impl IntoElement + use<> {
+    fn render_scrollbar(&self, cx: &App) -> impl IntoElement + use<> {
         div()
             .absolute()
             .top(px(GRID_PAD_Y))
             .left_0()
             .right_0()
             .h(self.line_height * self.terminal.size().rows as f32)
-            // No `scrollbar_show` override: the bar takes `cx.theme()`'s, which
-            // `apply_theme` pins to `Scrolling` for every list in the app. A
-            // pane disagreeing with the sidebar about when a scrollbar is worth
-            // showing would be the odd one out.
-            .child(Scrollbar::vertical(&self.scroll_handle).id("terminal-scrollbar"))
+            .child(
+                Scrollbar::vertical(&self.scroll_handle)
+                    .scrollbar_show(scroller_style(cx.should_auto_hide_scrollbars()))
+                    .id("terminal-scrollbar"),
+            )
     }
 
     fn grid_line(
@@ -8301,7 +8301,7 @@ impl Render for TerminalView {
             }))
             .child(TerminalElement::new(entity))
             .children(composer_docked)
-            .child(self.render_scrollbar())
+            .child(self.render_scrollbar(cx))
             .children(search_bar)
             .children(input_bar)
             .children(completion_menu)
