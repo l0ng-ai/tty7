@@ -808,6 +808,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSidebarGroupingDesc => {
             "Группировать незакреплённые вкладки по репозиторию Git, SSH-вкладки по хосту."
         }
+        L10nKey::SettingsSidebarIcons => "Значки на боковой панели",
+        L10nKey::SettingsSidebarIconsDesc => {
+            "Показывать перед именем вкладки логотип агента или значок терминала."
+        }
         L10nKey::DocumentDock => "Рядом с терминалом",
         L10nKey::DocumentFill => "На всё окно",
         L10nKey::SettingsNotifications => "Уведомления",
@@ -1204,6 +1208,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchSidebarGroupingKeywords => {
             "вкладки группы автоматически репозиторий хост закрепить разгруппировать заголовок боковая панель папка tabs group grouping auto repo repository git ssh host pinned pin ungrouped header sidebar flat folder"
+        }
+        L10nKey::SettingsSearchSidebarIconsKeywords => {
+            "значки иконки логотип агент терминал только текст боковая панель вкладки icons icon avatar logo glyph text only sidebar tab rows"
         }
         L10nKey::SettingsSearchSmartSelectionKeywords => {
             "двойной щелчок слово путь выделение скобки почта double click word url path select semantic bracket email"
