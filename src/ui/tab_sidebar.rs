@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use crate::core::config::Config;
 use crate::core::group_key::{
-    AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
-    place,
+    AutoKey, Crossing, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names,
+    pinned_names, place,
 };
 use crate::terminal::git_status::GitStatusCache;
 use crate::ui::app::{TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
@@ -2675,7 +2675,10 @@ impl Tty7App {
     /// — that is what lets a tab dragged out of a folder group while it is
     /// still inside the folder stay out: the watch already knows it is
     /// inside, so staying there is no entry. Only a tab not already kept in a
-    /// pinned group acts on an entry; a kept tab never leaves on its own.
+    /// pinned group acts on an entry, and only a tab kept in a *folder* group
+    /// acts on an exit: walking out of the folder hands it back to auto
+    /// grouping (#1224). A tab hand-filed into a group has not walked into
+    /// anything, so neither rule moves it.
     ///
     /// A tab is only looked at once its repo probe has answered. Before that
     /// the question "is it inside" has half an answer — the cwd without the
@@ -2721,16 +2724,32 @@ impl Tty7App {
             };
             let inside = self.sidebar_groups.folder_for(Some(cwd), home.as_deref());
             let mut watch = tab.folder_watch.get();
-            let entered = watch.observe(inside);
+            let crossing = watch.observe(inside);
             tab.folder_watch.set(watch);
-            let kept = tab
-                .group
-                .get()
-                .is_some_and(|g| self.sidebar_groups.contains(g));
-            if let Some(id) = entered
-                && !kept
-            {
-                tab.group.set(Some(id));
+            let kept = tab.group.get().filter(|g| self.sidebar_groups.contains(*g));
+            // A tab kept in a folder group has walked out of the folder the
+            // group was pinned for: the pin said "keep this folder's tabs
+            // together", and this one is no longer in it. It goes back to auto
+            // grouping — into the folder it walked into instead, when that is
+            // where it went (#1224). Without this a tab that followed its repo
+            // into another workspace stayed under the pinned group until the
+            // group was unpinned, which is when the regroup finally caught up.
+            //
+            // A tab filed into a folder group by hand, from a cwd that was
+            // never inside that folder, has not *left* anything: the watch only
+            // reports an exit for a tab it saw inside.
+            let moved = match (kept, crossing) {
+                (
+                    Some(kept),
+                    Crossing {
+                        left: Some(left), ..
+                    },
+                ) if left == kept => Some(crossing.entered),
+                (Some(_), _) => None,
+                (None, Crossing { entered, .. }) => entered.map(Some),
+            };
+            if let Some(group) = moved {
+                tab.group.set(group);
                 joined = true;
             }
         }
@@ -3666,6 +3685,133 @@ mod fold_tests {
                 Some(GroupKey::Pinned(probed)),
                 "and the pinned folder beats the repo root it sits in"
             );
+        });
+    }
+
+    /// The other half of rule 2. A tab kept in a folder group that walks out
+    /// of the folder goes back to auto grouping, where its cwd decides — the
+    /// pin was a statement about the folder, and this tab is no longer in it
+    /// (#1224). It used to stay under the pinned group until the group was
+    /// unpinned, so a tab that followed its repo into another workspace was
+    /// left behind in the group it started in.
+    #[gpui::test]
+    fn a_tab_that_leaves_a_pinned_folder_goes_back_to_auto_grouping(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        let pinned = app.update(&mut vcx, |app, cx| {
+            let pinned = folder(app, "/w/pinned", cx);
+            plant_repo(app, 0, "/w/pinned/src", "/w/pinned", cx);
+            cx.notify();
+            pinned
+        });
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(
+                app.tabs[0].group.get(),
+                Some(pinned),
+                "joined on the way in"
+            );
+            assert_eq!(
+                app.sidebar_group_keys(cx)[0],
+                Some(GroupKey::Pinned(pinned))
+            );
+        });
+
+        // The tab moves to the repo of another workspace, as it does when a
+        // conversation opens somewhere else.
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/other/src", "/w/other", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(
+                app.tabs[0].group.get(),
+                None,
+                "walked out of the pinned folder, so it is no longer kept there"
+            );
+            assert_eq!(
+                app.sidebar_group_keys(cx)[0],
+                repo("/w/other"),
+                "and the new repo's group has it"
+            );
+            assert_eq!(
+                app.sidebar_groups.pinned.len(),
+                1,
+                "the group itself is untouched: only its tab left"
+            );
+        });
+    }
+
+    /// A tab walked straight out of one pinned folder and into another: it is
+    /// released from the first and filed under the second in the same frame.
+    #[gpui::test]
+    fn a_tab_that_walks_from_one_pinned_folder_into_another_changes_groups(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        let (first, second) = app.update(&mut vcx, |app, cx| {
+            let first = folder(app, "/w/first", cx);
+            let second = folder(app, "/w/second", cx);
+            plant_repo(app, 0, "/w/first/src", "/w/first", cx);
+            cx.notify();
+            (first, second)
+        });
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.tabs[0].group.get(), Some(first));
+        });
+
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/second/src", "/w/second", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(
+                app.tabs[0].group.get(),
+                Some(second),
+                "the folder it walked into keeps it now"
+            );
+            assert_eq!(
+                app.sidebar_group_keys(cx)[0],
+                Some(GroupKey::Pinned(second))
+            );
+        });
+    }
+
+    /// A tab filed into a folder group by hand, from a cwd that is not in that
+    /// folder, has not walked out of anything: it stays where it was put.
+    #[gpui::test]
+    fn a_tab_filed_into_a_folder_from_outside_it_stays(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        let work = app.update(&mut vcx, |app, cx| {
+            let work = folder(app, "/w/kept", cx);
+            plant_repo(app, 0, "/w/elsewhere", "/w/elsewhere", cx);
+            cx.notify();
+            work
+        });
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(app.tabs[0].group.get(), None, "outside it, so not joined");
+            app.set_tab_group(0, Some(work), cx);
+        });
+        for _ in 0..3 {
+            app.update(&mut vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+        }
+
+        app.update(&mut vcx, |app, cx| {
+            assert_eq!(
+                app.tabs[0].group.get(),
+                Some(work),
+                "never inside the folder, so nothing reported walking out of it"
+            );
+            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(work)));
         });
     }
 
