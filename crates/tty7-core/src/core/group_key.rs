@@ -330,6 +330,17 @@ pub struct EntryWatch {
     last: Option<Option<GroupId>>,
 }
 
+/// What one look told an [`EntryWatch`]: the folder the tab walked into, and
+/// the one it walked out of. Both at once when it went from one pinned folder
+/// straight into another, and neither while it stays where it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Crossing {
+    /// The folder the tab just entered, if any.
+    pub entered: Option<GroupId>,
+    /// The folder the tab just left, if any.
+    pub left: Option<GroupId>,
+}
+
 impl EntryWatch {
     /// For a tab that already existed when this window met it — restored from
     /// the machine tree at launch, or on a pull. The first look only
@@ -348,14 +359,17 @@ impl EntryWatch {
     }
 
     /// Records that the tab is now in `now` (the deepest pinned folder
-    /// containing it, if any), and answers the folder it just entered.
-    pub fn observe(&mut self, now: Option<GroupId>) -> Option<GroupId> {
-        let entered = match self.last {
-            Some(before) => now.filter(|g| before != Some(*g)),
-            None => None,
+    /// containing it, if any), and answers the crossings that move made.
+    pub fn observe(&mut self, now: Option<GroupId>) -> Crossing {
+        let (entered, left) = match self.last {
+            Some(before) => (
+                now.filter(|g| before != Some(*g)),
+                before.filter(|g| Some(*g) != now),
+            ),
+            None => (None, None),
         };
         self.last = Some(now);
-        entered
+        Crossing { entered, left }
     }
 }
 
@@ -536,16 +550,20 @@ mod tests {
     fn a_fresh_tab_entering_a_folder_joins_it() {
         let g = GroupId::new();
         let mut watch = EntryWatch::fresh();
-        assert_eq!(watch.observe(None), None);
-        assert_eq!(watch.observe(Some(g)), Some(g), "outside to inside");
-        assert_eq!(watch.observe(Some(g)), None, "staying inside is no entry");
+        assert_eq!(watch.observe(None).entered, None);
+        assert_eq!(watch.observe(Some(g)).entered, Some(g), "outside to inside");
+        assert_eq!(
+            watch.observe(Some(g)).entered,
+            None,
+            "staying inside is no entry"
+        );
     }
 
     #[test]
     fn a_fresh_tab_opened_inside_a_folder_joins_on_its_first_look() {
         let g = GroupId::new();
         let mut watch = EntryWatch::fresh();
-        assert_eq!(watch.observe(Some(g)), Some(g));
+        assert_eq!(watch.observe(Some(g)).entered, Some(g));
     }
 
     /// A tab this window met already in place keeps the group whoever had it
@@ -554,9 +572,13 @@ mod tests {
     fn a_restored_tab_is_not_pulled_in_by_where_it_already_is() {
         let g = GroupId::new();
         let mut watch = EntryWatch::baseline();
-        assert_eq!(watch.observe(Some(g)), None);
-        assert_eq!(watch.observe(None), None);
-        assert_eq!(watch.observe(Some(g)), Some(g), "but walking back in is");
+        assert_eq!(watch.observe(Some(g)).entered, None);
+        assert_eq!(watch.observe(None).entered, None);
+        assert_eq!(
+            watch.observe(Some(g)).entered,
+            Some(g),
+            "but walking back in is"
+        );
     }
 
     /// Dragged out while inside: not pulled back until it leaves and comes
@@ -566,20 +588,61 @@ mod tests {
     fn a_tab_dragged_out_is_not_pulled_back_until_it_re_enters() {
         let g = GroupId::new();
         let mut watch = EntryWatch::fresh();
-        assert_eq!(watch.observe(Some(g)), Some(g), "joined on the way in");
+        assert_eq!(
+            watch.observe(Some(g)).entered,
+            Some(g),
+            "joined on the way in"
+        );
         // … dragged out here; the cwd has not moved …
-        assert_eq!(watch.observe(Some(g)), None, "still inside: stays out");
-        assert_eq!(watch.observe(Some(g)), None);
-        assert_eq!(watch.observe(None), None, "left");
-        assert_eq!(watch.observe(Some(g)), Some(g), "re-entered: joins again");
+        assert_eq!(
+            watch.observe(Some(g)).entered,
+            None,
+            "still inside: stays out"
+        );
+        assert_eq!(watch.observe(Some(g)).entered, None);
+        assert_eq!(watch.observe(None).left, Some(g), "left");
+        assert_eq!(
+            watch.observe(Some(g)).entered,
+            Some(g),
+            "re-entered: joins again"
+        );
+    }
+
+    /// Leaving is reported the same way entering is: a tab that walks out of a
+    /// pinned folder is one no longer in it, which is what releases it from
+    /// that folder's group.
+    #[test]
+    fn walking_out_of_a_folder_is_reported_as_leaving_it() {
+        let g = GroupId::new();
+        let mut watch = EntryWatch::fresh();
+        watch.observe(Some(g));
+        let crossing = watch.observe(None);
+        assert_eq!(crossing.left, Some(g));
+        assert_eq!(crossing.entered, None);
+        assert_eq!(
+            watch.observe(None).left,
+            None,
+            "outside is not a second exit"
+        );
+    }
+
+    /// A tab that was never in the folder it is filed under has not left it,
+    /// so nothing is reported and a hand-filed tab is not thrown back out.
+    #[test]
+    fn a_tab_never_inside_the_folder_has_not_left_it() {
+        let mut watch = EntryWatch::fresh();
+        assert_eq!(watch.observe(None), Crossing::default());
+        assert_eq!(watch.observe(None), Crossing::default());
     }
 
     #[test]
-    fn moving_from_one_folder_into_another_is_an_entry() {
+    fn moving_from_one_folder_into_another_is_an_entry_and_an_exit() {
         let (a, b) = (GroupId::new(), GroupId::new());
         let mut watch = EntryWatch::fresh();
         watch.observe(Some(a));
-        assert_eq!(watch.observe(Some(b)), Some(b));
+        let crossing = watch.observe(Some(b));
+        assert_eq!(crossing.entered, Some(b));
+        assert_eq!(crossing.left, Some(a));
     }
 
     /// The same remote path on two machines is two directories.
