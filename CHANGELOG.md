@@ -99,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Claude Code keeps its blue dot through compaction** — When Claude Code
+  compacts its context mid-turn, the pane and `tty7 agents` now keep showing
+  it as working until the turn ends or Claude needs input (#1393).
+
 - **The composer finds a named Claude Code session's input** — Once a
   session is named, Claude Code writes the name into the line over its input,
   and the composer no longer recognized the input there: ⌘I did nothing. In

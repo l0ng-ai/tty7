@@ -118,10 +118,9 @@ fn effective_event<'a>(agent: &str, event: &'a str, stdin_json: &str) -> Option<
             return None;
         }
     }
-    // Qoder, its China build and CodeBuddy also emit SessionStart after
-    // compacting the active turn. Preserve its status until a real turn or
-    // session boundary arrives.
-    if matches!(agent, "qodercli" | "qoderclicn" | "codebuddy")
+    // These agents also emit SessionStart after compacting the active turn.
+    // Preserve its status until a real turn or session boundary arrives.
+    if matches!(agent, "claude" | "qodercli" | "qoderclicn" | "codebuddy")
         && event == "session-start"
         && let Ok(payload) = serde_json::from_str::<serde_json::Value>(stdin_json)
         && payload.get("source").and_then(|value| value.as_str()) == Some("compact")
@@ -3348,46 +3347,57 @@ mod tests {
 
     #[test]
     fn qoder_compaction_preserves_the_active_turn() {
+        assert_compaction_preserves_the_active_turn("qodercli");
+    }
+
+    #[test]
+    fn claude_compaction_preserves_the_active_turn() {
+        assert_compaction_preserves_the_active_turn("claude");
+    }
+
+    fn assert_compaction_preserves_the_active_turn(agent: &str) {
         use crate::core::cli_agent::{AgentSessionState, AgentStatus};
 
         let mut state = AgentSessionState::default();
         state.apply_event(&round_trip(
-            "qodercli",
+            agent,
             "prompt-submit",
             r#"{"session_id":"q-1","cwd":"/repo","prompt":"Continue the task"}"#,
         ));
+        assert_eq!(state.status, AgentStatus::Working);
         let before = state.clone();
         let compact = r#"{"session_id":"q-1","cwd":"/repo","source":"compact"}"#;
-        if let Some(event) = effective_event("qodercli", "session-start", compact) {
-            state.apply_event(&round_trip("qodercli", event, compact));
+        if let Some(event) = effective_event(agent, "session-start", compact) {
+            state.apply_event(&round_trip(agent, event, compact));
         }
         assert_eq!(state, before, "compaction must preserve the active turn");
 
-        state.apply_event(&round_trip("qodercli", "tool-complete", "{}"));
+        state.apply_event(&round_trip(agent, "tool-complete", "{}"));
         assert_eq!(state.status, AgentStatus::Working);
-        state.apply_event(&round_trip("qodercli", "stop", "{}"));
+        state.apply_event(&round_trip(agent, "stop", "{}"));
         assert_eq!(state.status, AgentStatus::Done);
 
         for input in [
             r#"{"source":"startup","message":"compact"}"#,
             r#"{"source":"resume"}"#,
             r#"{"source":"clear"}"#,
+            r#"{"source":"fork"}"#,
             "{}",
             "not JSON",
         ] {
-            let event = effective_event("qodercli", "session-start", input)
+            let event = effective_event(agent, "session-start", input)
                 .expect("ordinary session starts still reach the state machine");
             let mut session = before.clone();
-            session.apply_event(&round_trip("qodercli", event, input));
+            session.apply_event(&round_trip(agent, event, input));
             assert_eq!(session.status, AgentStatus::Idle, "{input}");
         }
         assert_eq!(
-            effective_event("claude", "session-start", compact),
+            effective_event("codex", "session-start", compact),
             Some("session-start"),
-            "the filter is specific to Qoder"
+            "other agents still report session starts"
         );
         assert_eq!(
-            effective_event("qodercli", "prompt-submit", compact),
+            effective_event(agent, "prompt-submit", compact),
             Some("prompt-submit")
         );
     }
