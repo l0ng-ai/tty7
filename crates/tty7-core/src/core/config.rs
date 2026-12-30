@@ -297,6 +297,12 @@ pub struct Config {
     /// either way.
     #[serde(default = "default_true")]
     pub sidebar_auto_grouping: bool,
+    /// Whether a sidebar row starts with its avatar — the agent's brand mark,
+    /// or the terminal glyph. Off, the list is text only and the row's title
+    /// takes the space the icon had. On by default: the mark is how the eye
+    /// tells one agent from another down a column of twenty.
+    #[serde(default = "default_true")]
+    pub sidebar_show_icons: bool,
     #[serde(default, deserialize_with = "de_lenient")]
     pub notify_on_command_finish: NotifyMode,
     pub check_for_updates: bool,
@@ -845,6 +851,7 @@ impl Default for Config {
             editor_lsp: true,
             editor_git_gutter: true,
             sidebar_auto_grouping: true,
+            sidebar_show_icons: true,
             notify_on_command_finish: NotifyMode::Unfocused,
             check_for_updates: true,
             mobile_access: false,
@@ -1938,6 +1945,21 @@ mod tests {
         let json = serde_json::to_string(&off).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.sidebar_auto_grouping, "persisted");
+    }
+
+    #[test]
+    fn sidebar_show_icons_defaults_on_and_round_trips() {
+        assert!(Config::default().sidebar_show_icons);
+
+        // A file from before the key existed keeps the icons.
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert!(old.sidebar_show_icons);
+
+        let off: Config = serde_json::from_str(r#"{"sidebar_show_icons":false}"#).unwrap();
+        assert!(!off.sidebar_show_icons);
+        let json = serde_json::to_string(&off).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(!back.sidebar_show_icons, "persisted");
     }
 
     #[test]

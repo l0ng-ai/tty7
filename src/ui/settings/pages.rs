@@ -1402,6 +1402,7 @@ impl Tty7App {
             TabBarPosition::Left => 1,
         };
         let sidebar_auto_grouping = cfg.sidebar_auto_grouping;
+        let sidebar_show_icons = cfg.sidebar_show_icons;
         let confirm_idx = match cfg.confirm_close {
             ConfirmClose::Never => 0,
             ConfirmClose::WhenBusy => 1,
@@ -1463,6 +1464,12 @@ impl Tty7App {
             cx,
             |this, on, _, cx| this.set_sidebar_auto_grouping(on, cx),
         );
+        let icons = self.settings_switch(
+            "wt-sidebar-icons",
+            sidebar_show_icons,
+            cx,
+            |this, on, _, cx| this.set_sidebar_show_icons(on, cx),
+        );
         self.settings_group(
             Some(t(L10nKey::SettingsTabs)),
             None,
@@ -1483,6 +1490,12 @@ impl Tty7App {
                     t(L10nKey::SettingsSidebarGrouping),
                     t(L10nKey::SettingsSidebarGroupingDesc),
                     grouping,
+                    cx,
+                ),
+                self.settings_row(
+                    t(L10nKey::SettingsSidebarIcons),
+                    t(L10nKey::SettingsSidebarIconsDesc),
+                    icons,
                     cx,
                 ),
                 self.settings_row(

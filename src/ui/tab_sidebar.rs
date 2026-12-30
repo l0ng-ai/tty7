@@ -89,6 +89,9 @@ mod row_metrics {
     pub(super) const ROW_PAD: f32 = 8.;
     /// The avatar handed to `tab_avatar_plain`.
     pub(super) const AVATAR: f32 = 16.;
+    /// The slot the SSH state dot takes when the row has no avatar to carry
+    /// it — `sidebar_show_icons` off.
+    pub(super) const SSH: f32 = 8.;
     /// `gap_2p5` between the row's children.
     pub(super) const GAP: f32 = 10.;
     /// The trailing status mark, when the row has one.
@@ -105,9 +108,15 @@ mod row_metrics {
     /// group: both `xsmall` icons, which resolve to 12px.
     pub(super) const HEADER_ICON: f32 = 12.;
 
-    /// What a row can spend on text, before the badge is taken out.
-    pub(super) const fn text_budget(width: f32) -> f32 {
-        width - BORDER - 2. * LIST_PAD - 2. * ROW_PAD - AVATAR - GAP
+    /// What a row can spend on text, before the badge is taken out. A row with
+    /// no avatar (`sidebar_show_icons` off) starts at its title, so it has the
+    /// icon and the gap after it to spend on the name instead.
+    pub(super) const fn text_budget(width: f32, icons: bool) -> f32 {
+        let leading = match icons {
+            true => AVATAR + GAP,
+            false => 0.,
+        };
+        width - BORDER - 2. * LIST_PAD - 2. * ROW_PAD - leading
     }
 
     /// What a group header can spend on its name and the branch beside it.
@@ -261,6 +270,7 @@ impl Tty7App {
         let active = self.active;
         let sf = cx.global::<crate::ui::presets::Surfaces>().rail;
         let show_badges = self.mod_hint_badges;
+        let show_icons = cx.global::<Config>().sidebar_show_icons;
         let width = self.sidebar_px(window, cx);
         let query = self.sidebar_search.read(cx).value().trim().to_lowercase();
         // Blanked here, written again from paint: a row filtered out by the
@@ -635,11 +645,26 @@ impl Tty7App {
                     true => row_metrics::STATUS + row_metrics::GAP,
                     false => 0.,
                 };
+                // The avatar carries the SSH connection dot. With no avatar to
+                // draw it on, the row says the same thing in front of the title
+                // — a row must not lose the one mark that says it is on another
+                // machine along with the icons.
+                let ssh_mark = match show_icons {
+                    true => None,
+                    false => ssh_dot,
+                };
+                let ssh_extra = match ssh_mark.is_some() {
+                    true => row_metrics::SSH + row_metrics::GAP,
+                    false => 0.,
+                };
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
-                let label_avail =
-                    (row_metrics::text_budget(width) - badge_extra - zoom_extra - status_extra)
-                        .max(48.);
+                let label_avail = (row_metrics::text_budget(width, show_icons)
+                    - badge_extra
+                    - zoom_extra
+                    - status_extra
+                    - ssh_extra)
+                    .max(48.);
                 let title_size = 0.875 * rem;
                 let meta_size = META_REM * rem;
                 let title_font = if is_active { &title_font_active } else { &font };
@@ -1099,14 +1124,41 @@ impl Tty7App {
                             this.close_tab(i, window, cx);
                         }),
                     )
-                    .child(self.tab_avatar_plain(
-                        ("sidebar-avatar", i),
-                        agent,
-                        agent_status,
-                        ssh_dot,
-                        row_metrics::AVATAR,
-                        cx,
-                    ))
+                    .when(show_icons, |row| {
+                        row.child(
+                            div()
+                                .id(("sidebar-avatar-slot", i))
+                                // Whether the row draws its icon at all is a
+                                // setting, so a test has to be able to look.
+                                .debug_selector(|| "sidebar-avatar".into())
+                                .flex_shrink_0()
+                                .child(self.tab_avatar_plain(
+                                    ("sidebar-avatar", i),
+                                    agent,
+                                    agent_status,
+                                    ssh_dot,
+                                    row_metrics::AVATAR,
+                                    cx,
+                                )),
+                        )
+                    })
+                    .when_some(ssh_mark, |row, rgb| {
+                        row.child(
+                            div()
+                                .id(("sidebar-ssh", i))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(row_metrics::SSH))
+                                .child(
+                                    div()
+                                        .size(px(crate::ui::tab_strip::ROW_STATUS_DOT))
+                                        .rounded_full()
+                                        .bg(gpui::rgb(rgb)),
+                                ),
+                        )
+                    })
                     // Leading, like the chip's: the trailing end of a row is
                     // the badge's, and the close button fades in over it.
                     .when(zoomed, |row| {
@@ -3559,6 +3611,34 @@ mod fold_tests {
                 vec![(work, "work".to_string()), (tty7, "tty7".to_string())],
                 "the label kept its name; the folder went back to its own"
             );
+        });
+    }
+
+    /// `sidebar_show_icons` off: a row starts with its title — no agent logo,
+    /// no terminal glyph — and the room the icon had goes to the name (#1375).
+    #[gpui::test]
+    fn hiding_sidebar_icons_leaves_a_text_only_row(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("sidebar-avatar").is_some(),
+            "the icons are on by default"
+        );
+
+        app.update(&mut vcx, |_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_show_icons = false;
+            cx.set_global(cfg);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("sidebar-avatar").is_none(),
+            "nothing is drawn in front of the title"
+        );
+        app.update(&mut vcx, |app, _| {
+            assert!(drawn(app, 0) && drawn(app, 1), "the rows are still there");
         });
     }
 
