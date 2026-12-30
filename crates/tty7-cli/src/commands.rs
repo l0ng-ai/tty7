@@ -158,6 +158,23 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
             local_server(machine.as_deref(), "logs", crate::server::logs)
         }
         Some(Command::Doctor) => doctor(ctx, backend),
+        Some(Command::AgentFork(args)) => {
+            if let Some(machine) = machine.as_deref() {
+                bail!("`tty7 agent-fork` runs locally only — `-m {machine}` is not supported");
+            }
+            let code = tty7_core::core::agent_fork::run_agent_fork(
+                &args.agent,
+                &args.session_id,
+                &args.extra_args,
+            )?;
+            Ok(Outcome::Exit(
+                code,
+                Report {
+                    human: String::new(),
+                    json: Value::Null,
+                },
+            ))
+        }
     }
 }
 
@@ -5461,5 +5478,18 @@ mod tests {
         .to_string();
         assert!(err.contains("--paste needs text"), "{err}");
         assert!(backend.sent.is_empty());
+    }
+
+    #[test]
+    fn agent_fork_rejects_machine_flag() {
+        let mut backend = mock();
+        let err = execute(
+            cli(&["tty7", "-m", "box", "agent-fork", "antigravity", "abc-123"]),
+            &Context::default(),
+            &mut backend,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("-m box"), "{err}");
     }
 }
