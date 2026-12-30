@@ -219,18 +219,19 @@ if [[ -n "$SIGN_ID" ]]; then
     <key>com.apple.security.cs.allow-jit</key><true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
     <key>com.apple.security.cs.disable-library-validation</key><true/>
-    <!-- Deliberately nothing beyond those three, and in particular no TCC
-         entitlement to match the usage strings in Info.plist. Those strings
-         are about a *child* process's request: macOS attributes it to tty7.app
-         as the responsible process and reads the wording from its bundle. The
-         hardened-runtime entitlement, by contrast, is checked against the
-         process actually sending the request — the child, carrying its own
-         signature, since entitlements are per-executable and never inherited.
-         So camera / microphone / location / apple-events on tty7.app would do
-         nothing for a pane, while widening what injected code could reach
-         under tty7's identity; this bundle already carries
-         disable-library-validation. Same reasoning the comments below use to
-         keep the GUI's entitlements off the CLI. -->
+    <key>com.apple.security.device.audio-input</key><true/>
+    <!-- The three cs.* keys cover gpui's Metal path. audio-input is here for
+         a pane, not for the GUI itself: under the hardened runtime, tccd's
+         prompting policy for kTCCServiceMicrophone requires the entitlement
+         on the *responsible* process — tty7.app for anything a pane forks —
+         so with usage strings alone a pane's microphone request is denied
+         with no prompt and nothing to grant in System Settings. The rest of
+         the Info.plist usage strings stay deliberately matched by no TCC
+         entitlement: only the microphone is known to hit that
+         responsible-process check, and each extra entitlement widens what
+         injected code could reach under tty7's identity; this bundle already
+         carries disable-library-validation. Same reasoning the comments below
+         use to keep the GUI's entitlements off the CLI. -->
 </dict>
 </plist>
 ENT
