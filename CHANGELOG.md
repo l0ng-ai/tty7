@@ -99,6 +99,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The terminal scrollbar follows macOS's "Show scroll bars" setting** — With
+  System Settings → Appearance → Show scroll bars set to Always, the scrollback
+  bar of a terminal pane now stays visible and draggable whenever there is
+  scrollback, instead of fading out after a moment (#1397). The setting is read
+  as each pane draws, so flipping it takes effect without restarting tty7; on
+  the trackpad's When-scrolling mode the bar behaves as before. Other lists in
+  the app keep their fading overlay bar.
+
 - **Claude Code keeps its blue dot through compaction** — When Claude Code
   compacts its context mid-turn, the pane and `tty7 agents` now keep showing
   it as working until the turn ends or Claude needs input (#1393).
