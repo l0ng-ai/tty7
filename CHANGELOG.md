@@ -99,6 +99,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The composer finds a named Claude Code session's input** — Once a
+  session is named, Claude Code writes the name into the line over its input,
+  and the composer no longer recognized the input there: ⌘I did nothing. In
+  such a session it could also mistake a line Claude printed in its reply for
+  the input's top and cover the reply below it. Both are fixed (#1390).
+
 - **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
   Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
   selected it kept the chord, so a full-screen program that keeps its own
