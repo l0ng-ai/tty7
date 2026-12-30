@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a session it could also mistake a line Claude printed in its reply for
   the input's top and cover the reply below it. Both are fixed (#1390).
 
+- **Claude Code status follows continuing work** — The dot stays blue when
+  Claude reports background tasks at the end of a turn. If a `/goal` check
+  sends the same session back to work, the dot turns blue again as soon as
+  Claude starts its next tool (#1395).
+
 - **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
   Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
   selected it kept the chord, so a full-screen program that keeps its own
