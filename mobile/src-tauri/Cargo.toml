@@ -25,6 +25,7 @@ tty7-mobile-client = { path = "../../crates/tty7-mobile-client" }
 tty7-mobile-proto = { path = "../../crates/tty7-mobile-proto" }
 
 anyhow = "1"
+base64 = "0.22"
 iroh = "1.2"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Shortcuts for the next and previous workspace** — ⌃⌘→ and ⌃⌘← on macOS,
+  Ctrl+Shift+PgDn and Ctrl+Shift+PgUp on Windows and Linux. They work like
+  ⌃⇥: keep the modifiers held to move along the list, and let go to open the
+  workspace you stopped on. The ones you pass are not opened, and the order is
+  the workspaces' numbers, so it does not change as you switch. Rebind them as
+  `NextWorkspace` and `PrevWorkspace`. At a prompt on macOS, ⌃⌘← and ⌃⌘→ used to
+  do the same as ⌘← and ⌘→, which still go to the start and end of the line
+  (#1384).
+
 - **Refresh in the Files header** — The Files tab's heading has a Refresh
   button, like the SFTP browser's, that re-reads every folder the tree is
   showing (#1244).
@@ -60,14 +69,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   phone app's agent status. It is absent when nothing is asked, so existing
   readers see no change.
 
+### Changed
+
+- **⌘W on an empty window closes it** — Closing the last tab still leaves the
+  window on the home page, but pressing ⌘W again there now closes the window.
+  It used to do nothing. Unlike the window's close button, it keeps the
+  workspace: closing an empty window that way deletes the workspace, and one
+  press too many shouldn't take its name and closed tabs with it. Holding ⌘W
+  to clear the tabs stops at the home page; only a fresh press closes the
+  window. Ctrl+Shift+W does the same on Windows and Linux (#1386).
+
+- **After a reconnect, the tab on screen comes back first** — Reconnecting to
+  a machine replays every pane's history over the one link, and every pane
+  used to ask at once, so the pane you were looking at got a thirtieth of the
+  link and finished with all the others. Now each window's tab on screen is
+  relinked first and has the link to itself until its replay is through; the
+  other tabs follow, most recently used first. Switching to another tab while
+  that is under way brings that tab forward too.
+
+- **SSH links are compressed unless a host says otherwise** — A host whose
+  profile leaves compression blank now asks for `zlib@openssh.com` ahead of
+  `none` (OpenSSH's own default is off). Reconnecting to a machine replays
+  every pane's history, which is mostly spinner and status-line redraws and
+  compresses about twentyfold, so on a slow or relayed path the panes come
+  back in seconds rather than minutes. A server without zlib still connects;
+  a host can opt out with `Compression no` in ssh config or `none` in its
+  profile, and jump hosts, which only carry the next hop's encrypted stream,
+  are left uncompressed.
+
 ### Fixed
 
-- **The CLI resize e2e no longer fails on a correct capture** —
+- **The composer finds a named Claude Code session's input** — Once a
+  session is named, Claude Code writes the name into the line over its input,
+  and the composer no longer recognized the input there: ⌘I did nothing. In
+  such a session it could also mistake a line Claude printed in its reply for
+  the input's top and cover the reply below it. Both are fixed (#1390).
+
+- **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
+  Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
+  selected it kept the chord, so a full-screen program that keeps its own
+  selection and binds copy to the same chord, like Claude Code's fullscreen
+  renderer, never saw it. When the program has turned on the kitty keyboard
+  protocol and nothing is selected in tty7, Ctrl+Shift+C now reaches it.
+  Without the protocol, and at a prompt tty7's editor owns, Copy keeps the
+  chord as before, since there it could only arrive as Ctrl+C (#1378).
+
+- **⌘C copies in Claude Code's fullscreen mode** — A full-screen program
+  that keeps its own selection, like Claude Code's fullscreen renderer, binds
+  copy to ⌘C, but tty7 never told it Cmd was held, so with nothing selected
+  in tty7 the key did nothing. When the program has turned on the kitty
+  keyboard protocol, ⌘C with nothing selected now reaches it as Super+C, the
+  way kitty, Ghostty and WezTerm send it. Copying a tty7 selection is
+  unchanged, and no other ⌘ shortcut changes (#1376).
+
+- **The update check no longer fails on a shared rate limit** - Checking for
+  updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
+  hour per IP address, shared by every machine and tool behind one router.
+  Once anything else on the network spent them, Settings showed "GitHub API
+  rate limit exceeded" and no update arrived. The check now signs in with the
+  same token the GitHub panel uses (`GH_TOKEN`, `GITHUB_TOKEN`, then
+  `gh auth token`), which carries the user's own 5,000-an-hour quota. Without
+  a token, or with one GitHub rejects, it asks anonymously as before. The
+  token goes only to `api.github.com`, never to the release-asset download.
+
+- **Clicking a path an agent printed from another folder opens it** - A
+  relative path was only looked up under the pane's directory and its
+  repository, so a coding agent started in one repository and working in the
+  one beside it printed paths that a Ctrl/Cmd-click answered with "nothing by
+  that name". A click that misses both now searches the folders above the
+  pane's directory, the pane's directory and repository (for a file whose path
+  ends in what was printed), and the folders beside the repository, and opens
+  the first match. The folder it was found under becomes an extra root for that
+  pane, so the agent's later paths underline without a search.
+
+- **Phone access works with the Linux tarball** — When `tty7-server` cannot
+  find `tty7-gateway` beside it or on PATH, it now starts the bundled
+  `tty7-app --mobile-gateway` so you can turn on Allow phone access (#1354).
+
+- **The CLI resize e2e no longer fails on a correct capture** -
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell
   repainted after a resize, that restore (`?1004h` from ConPTY, `?2004h` from
   bash) failed the test on a correct capture and turned CI red on `main` at
   random (#1330).
+
+- **Long Markdown files preview without freezing the window** — With the
+  editor's Markdown preview on, opening a long notes file (hundreds of KB)
+  froze tty7: the preview laid out the whole document on every repaint, and
+  the window repaints whenever a terminal prints. It now draws only the part
+  on screen and takes the text only when it changes (#1328).
+
+- **Markdown preview text can be selected and copied** — The editor's rendered
+  Markdown ignored the mouse, so nothing you were reading could be copied out.
+  Drag to select, ⌘C / Ctrl+C to copy and ⌘A / Ctrl+A to select all now work
+  there, as they already did in the GitHub panel.
 
 - **The mobile keyboard key puts the keyboard away** — On the phone app, a
   second tap on the keyboard key now closes the keyboard whether it was opened

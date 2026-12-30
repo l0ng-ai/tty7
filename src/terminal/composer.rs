@@ -595,10 +595,24 @@ fn is_rule(row: &str, width: usize) -> bool {
     t.chars().count() >= width * 3 / 5 && t.chars().all(|c| c == '─')
 }
 
+/// A rule, or one with a label set into it: Claude Code writes a named
+/// session's name into the rule over its input, as `──── name ─`. The label
+/// is one stretch of text between the rule's two ends, so a line of prose
+/// with a dash at each end does not pass.
+fn is_labelled_rule(row: &str, width: usize) -> bool {
+    let t = row.trim();
+    let label = t.trim_matches('─');
+    t.chars().count() >= width * 3 / 5
+        && t.starts_with("───")
+        && t.ends_with('─')
+        && !label.contains('─')
+}
+
 /// Find `agent`'s input area in `rows`, the screen's lines top to bottom.
 ///
 /// - **Claude Code** draws its input between two full-width rules with `❯`
-///   on the first line, and its status rows under the lower rule.
+///   on the first line, and its status rows under the lower rule. The upper
+///   rule carries the session's name once it has one.
 /// - **Codex** starts its input line with `›`, on a padded block.
 /// - **Gemini** shades it as a block whose first line is `> ` — see
 ///   [`gemini_input_top`] for its other drawings.
@@ -629,16 +643,18 @@ pub(super) fn input_area(agent: CLIAgent, rows: &[String], width: usize) -> Opti
     match agent {
         CLIAgent::Claude => {
             let rules: Vec<usize> = (floor..rows.len())
-                .filter(|&i| is_rule(&rows[i], width))
+                .filter(|&i| is_labelled_rule(&rows[i], width))
                 .collect();
+            // The prompt opens the block, right under the upper rule. Found
+            // anywhere between two rules, a rule the agent printed further up
+            // could pair with the input's lower one, and the box would cover
+            // the output in between.
             rules.windows(2).rev().find_map(|pair| {
                 let (upper, lower) = (pair[0], pair[1]);
-                (upper + 1..lower)
-                    .any(|i| starts(i, '❯'))
-                    .then(|| InputArea {
-                        top: upper,
-                        mode: Some(claude_mode(&rows[lower + 1..])),
-                    })
+                (upper + 1 < lower && starts(upper + 1, '❯')).then(|| InputArea {
+                    top: upper,
+                    mode: Some(claude_mode(&rows[lower + 1..])),
+                })
             })
         }
         CLIAgent::Codex => {
@@ -4218,6 +4234,102 @@ mod tests {
         );
     }
 
+    /// A named session's name sits in the upper rule, and the rule still
+    /// opens the input.
+    #[test]
+    fn a_named_claude_sessions_input_is_found() {
+        let rows = screen(&[
+            "⏺ Done.",
+            "",
+            "──────────────────── tty7-contribution ─",
+            "❯\u{a0}",
+            RULE,
+            "  /tty7 [main]  Opus 5.5  ctx:49%",
+            "  ⏵⏵ bypass permissions on",
+        ]);
+        assert_eq!(
+            input_area(CLIAgent::Claude, &rows, 40),
+            Some(InputArea {
+                top: 2,
+                mode: Some("bypassPermissions")
+            })
+        );
+    }
+
+    /// A rule Claude printed in its reply is not the input's upper rule. It
+    /// pairs with nothing but the rule right after it, and the prompt has to
+    /// open the block, so it cannot reach down to the input's lower rule and
+    /// put the box over the reply in between.
+    #[test]
+    fn a_rule_in_the_reply_does_not_pair_with_the_inputs() {
+        let rows = screen(&[
+            "⏺ Here is the bottom of the pane:",
+            "",
+            "  ────────────────── tty7-contribution ─",
+            "  ❯",
+            "  ──────────────────────────────────────",
+            "",
+            "  So the box was not found.",
+            "",
+            "──────────────────── tty7-contribution ─",
+            "❯\u{a0}",
+            RULE,
+            "  ⏵⏵ bypass permissions on",
+        ]);
+        assert_eq!(
+            input_area(CLIAgent::Claude, &rows, 40).map(|a| a.top),
+            Some(8)
+        );
+        // A rule above and the prompt further down, with the real upper rule
+        // gone from the screen: nothing to cover.
+        let rows = screen(&[
+            RULE,
+            "",
+            "  So the box was not found.",
+            "",
+            "⏺ more output",
+            "❯ ",
+            RULE,
+            "  ⏵⏵ bypass permissions on",
+        ]);
+        assert_eq!(input_area(CLIAgent::Claude, &rows, 40), None);
+    }
+
+    #[test]
+    fn a_labelled_rule_is_one_label_between_two_runs_of_rule() {
+        assert!(is_labelled_rule(RULE, 40));
+        assert!(is_labelled_rule(
+            "──────────────────── tty7-contribution ─",
+            40
+        ));
+        // The label is one stretch: text with a dash inside it is prose.
+        assert!(!is_labelled_rule(
+            "─────────── one ─ two ─ three ──────────",
+            40
+        ));
+        // A short rule with a heading in it, as a reply prints one.
+        assert!(!is_labelled_rule("───── Notes ─────", 40));
+        // Text that merely starts or ends with a dash.
+        assert!(!is_labelled_rule(
+            "─ a line of prose that ends on a dash ─",
+            40
+        ));
+    }
+
+    /// A named rule over something other than the prompt is not the input:
+    /// a picker titled the same way stays the agent's.
+    #[test]
+    fn a_named_rule_over_no_prompt_is_not_an_input_area() {
+        let rows = screen(&[
+            "──────────────────── tty7-contribution ─",
+            " Select model",
+            " ❯ 1. Default",
+            "   2. Opus",
+            RULE,
+        ]);
+        assert_eq!(input_area(CLIAgent::Claude, &rows, 40), None);
+    }
+
     #[test]
     fn claudes_default_mode_is_the_one_it_does_not_name() {
         let rows = screen(&[RULE, "❯ ", RULE, "  ? for shortcuts"]);
@@ -4233,7 +4345,7 @@ mod tests {
     }
 
     /// A permission prompt or a picker takes the input's place: no prompt
-    /// line between the rules, so no input area, so the box steps aside.
+    /// right under the upper rule, so no input area, so the box steps aside.
     #[test]
     fn claude_asking_something_is_not_an_input_area() {
         let rows = screen(&[

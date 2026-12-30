@@ -539,6 +539,20 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("ActivateTab7", per_platform("secondary-7", "alt-7")),
         ("ActivateTab8", per_platform("secondary-8", "alt-8")),
         ("ActivateTab9", per_platform("secondary-9", "alt-9")),
+        // The workspace's own Ctrl+Tab: hold to browse, release to switch, in
+        // the numbered order rather than the recent one. ⌘⌥ + arrows is the
+        // pane focus above. Off macOS every arrow chord is spoken for — Ctrl
+        // moves by word, Alt between panes, and GNOME keeps Ctrl+Alt for the
+        // desktop's workspaces — so it is Shift on the Ctrl+PgDn / Ctrl+PgUp
+        // that step through tabs.
+        (
+            "NextWorkspace",
+            per_platform("ctrl-cmd-right", "ctrl-shift-pagedown"),
+        ),
+        (
+            "PrevWorkspace",
+            per_platform("ctrl-cmd-left", "ctrl-shift-pageup"),
+        ),
         ("SelectWorkspace1", ""),
         ("SelectWorkspace2", ""),
         ("SelectWorkspace3", ""),
@@ -951,6 +965,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "ToggleSwitcher" => (
             CommandGroup::Workspaces,
             t(L10nKey::CmdSwitchWorkspace).to_string(),
+        ),
+        "NextWorkspace" => (
+            CommandGroup::Workspaces,
+            t(L10nKey::CmdNextWorkspace).to_string(),
+        ),
+        "PrevWorkspace" => (
+            CommandGroup::Workspaces,
+            t(L10nKey::CmdPreviousWorkspace).to_string(),
         ),
         "IncreaseFontSize" => (
             CommandGroup::View,
@@ -1763,6 +1785,8 @@ fn make_binding(action: &str, keystroke: &str) -> Option<KeyBinding> {
         "DeleteWorkspace" => KeyBinding::new(keystroke, DeleteWorkspace, None),
         "RenameWorkspace" => KeyBinding::new(keystroke, RenameWorkspace, None),
         "ToggleSwitcher" => KeyBinding::new(keystroke, ToggleSwitcher, None),
+        "NextWorkspace" => KeyBinding::new(keystroke, NextWorkspace, None),
+        "PrevWorkspace" => KeyBinding::new(keystroke, PrevWorkspace, None),
         "NewWindow" => KeyBinding::new(keystroke, NewWindow, None),
         "CloseWindow" => KeyBinding::new(keystroke, CloseWindow, None),
         "CloseActiveTab" => KeyBinding::new(keystroke, CloseActiveTab, None),

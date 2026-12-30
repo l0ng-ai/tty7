@@ -40,6 +40,15 @@ pub const ALPN: &[u8] = b"tty7/mobile/1";
 /// whatever addresses the gateway has moved to since pairing.
 pub const MDNS_SERVICE: &str = "tty7";
 
+/// Additional built-in iroh relay (deployed in China) added alongside n0's
+/// default production relays, so phones and gateways on networks where n0's
+/// relays are slow or unreachable still get a fast relay path.
+pub const EXTRA_RELAY_URL: &str = "https://122.51.164.233";
+
+/// Optional environment variable overriding the relay map with one or more
+/// custom relay URLs (separated by commas or whitespace).
+pub const RELAY_URL_ENV: &str = "TTY7_IROH_RELAY_URL";
+
 /// Bumped when a message changes shape. Carried in [`OpenReply::Ok`] so an app
 /// can tell the user to update rather than misread a newer gateway.
 pub const PROTOCOL_VERSION: u32 = 1;

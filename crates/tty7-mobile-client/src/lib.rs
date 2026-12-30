@@ -6,17 +6,18 @@
 //! what to draw, and when to reconnect, is the app's business.
 
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
 use tty7_mobile_proto::{
-    ALPN, ControlEvent, ControlRequest, Diff, Frame, FrameReader, GridSize, MAX_UPLOAD,
-    MDNS_SERVICE, Open, OpenReply, PROTOCOL_VERSION, PairCode, PaneEvent, PaneRequest, TabCreated,
-    Uploaded, read_frame, write_bytes, write_msg,
+    ALPN, ControlEvent, ControlRequest, Diff, EXTRA_RELAY_URL, Frame, FrameReader, GridSize,
+    MAX_UPLOAD, MDNS_SERVICE, Open, OpenReply, PROTOCOL_VERSION, PairCode, PaneEvent, PaneRequest,
+    RELAY_URL_ENV, TabCreated, Uploaded, read_frame, write_bytes, write_msg,
 };
 
 /// How long to wait for a gateway to answer an [`Open`].
@@ -63,16 +64,50 @@ impl Host {
     }
 }
 
-/// Binds the phone's endpoint with iroh's public relays and address lookup,
-/// plus mDNS: on the gateway's own network that finds it by key even when the
-/// addresses the phone knows are stale and no relay can be reached. The phone
-/// only listens; it has no reason to announce itself. Where multicast is not
-/// allowed it does without.
+/// Builds the relay mode for the phone's endpoint: n0's default production
+/// relays plus [`EXTRA_RELAY_URL`], or a custom relay map when
+/// [`RELAY_URL_ENV`] is set.
+fn relay_mode() -> RelayMode {
+    relay_mode_from(
+        iroh::endpoint::default_relay_mode(),
+        std::env::var(RELAY_URL_ENV).ok().as_deref(),
+    )
+}
+
+fn relay_mode_from(base: RelayMode, env_override: Option<&str>) -> RelayMode {
+    if let Some(raw) = env_override {
+        let urls: Vec<RelayUrl> = raw
+            .split([',', ' ', '\t', '\n', '\r'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| RelayUrl::from_str(s).ok())
+            .collect();
+        if !urls.is_empty() {
+            return RelayMode::Custom(RelayMap::from_iter(urls));
+        }
+    }
+    if base != RelayMode::Default {
+        return base;
+    }
+    let map = base.relay_map();
+    if let Ok(extra) = RelayUrl::from_str(EXTRA_RELAY_URL) {
+        map.insert(extra.clone(), Arc::new(extra.into()));
+    }
+    RelayMode::Custom(map)
+}
+
+/// Binds the phone's endpoint with iroh's public relays, [`EXTRA_RELAY_URL`],
+/// and address lookup, plus mDNS: on the gateway's own network that finds it by
+/// key even when the addresses the phone knows are stale and no relay can be
+/// reached. The phone only listens; it has no reason to announce itself. Where
+/// multicast is not allowed it does without.
 pub async fn bind(secret: SecretKey) -> Result<Endpoint> {
     let mdns = MdnsAddressLookup::builder()
         .service_name(MDNS_SERVICE)
         .advertise(false);
+    let relays = relay_mode();
     match Endpoint::builder(presets::N0)
+        .relay_mode(relays.clone())
         .secret_key(secret.clone())
         .transport_config(transport())
         .address_lookup(mdns)
@@ -81,6 +116,7 @@ pub async fn bind(secret: SecretKey) -> Result<Endpoint> {
     {
         Ok(endpoint) => Ok(endpoint),
         Err(_) => Endpoint::builder(presets::N0)
+            .relay_mode(relays)
             .secret_key(secret)
             .transport_config(transport())
             .bind()
@@ -473,5 +509,29 @@ impl PaneReader {
             Some(frame) => Ok(Some(PaneItem::Event(frame.msg()?))),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_relay_mode_keeps_n0_and_adds_extra_relay() {
+        let default_map = RelayMode::Default.relay_map();
+        let mode = relay_mode_from(RelayMode::Default, None);
+        let map = mode.relay_map();
+        let extra = RelayUrl::from_str(EXTRA_RELAY_URL).unwrap();
+        assert!(map.contains(&extra));
+        assert_eq!(map.len(), default_map.len() + 1);
+    }
+
+    #[test]
+    fn env_override_replaces_relay_map() {
+        let mode = relay_mode_from(RelayMode::Default, Some("https://relay.example:3340"));
+        let map = mode.relay_map();
+        let custom = RelayUrl::from_str("https://relay.example:3340").unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.contains(&custom));
     }
 }

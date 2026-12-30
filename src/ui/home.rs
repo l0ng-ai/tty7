@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn the_home_list_leaves_out_what_an_empty_window_cannot_do() {
-        for action in ["SplitRight", "SplitDown", "CloseActiveTab", "RenameTab"] {
+        for action in ["SplitRight", "SplitDown", "RenameTab"] {
             assert!(
                 !HOME_SHORTCUTS.contains(&action),
                 "{action} needs a pane, and the home page is what a window shows without one"

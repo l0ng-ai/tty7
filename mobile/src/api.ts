@@ -4,6 +4,8 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+export const android = /Android/.test(navigator.userAgent);
+
 export interface Host {
   id: string;
   name: string;
@@ -191,17 +193,32 @@ export const paneLease = (handle: number, size: { cols: number; rows: number } |
  * checked here too so a big video is refused before it is read in. */
 export const MAX_UPLOAD = 20 * 2 ** 20;
 
-/** Sends a file to the machine a pane runs on; resolves with its path there.
- * The bytes go as the raw body; the rest rides in headers, encoded, since a
- * header is ASCII and a file name need not be. */
-export const upload = (hostId: string, machine: string | null, name: string, bytes: Uint8Array) =>
-  invoke<string>("upload", bytes, {
+// Android's WebView sends Tauri commands through JSON postMessage. A typed
+// array there becomes one JSON number per byte, even for a 20 MiB photo.
+function base64File(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onabort = () => reject(new Error("File read cancelled"));
+    reader.onload = () => {
+      const url = reader.result as string;
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Sends a file to the machine a pane runs on; resolves with its path there. */
+export async function upload(hostId: string, machine: string | null, file: File) {
+  const body = android ? { base64: await base64File(file) } : await file.arrayBuffer();
+  return invoke<string>("upload", body, {
     headers: {
       "x-host": encodeURIComponent(hostId),
-      "x-name": encodeURIComponent(name),
+      "x-name": encodeURIComponent(file.name),
       "x-machine": encodeURIComponent(machine ?? ""),
     },
   });
+}
 
 export interface Diff {
   root: string;

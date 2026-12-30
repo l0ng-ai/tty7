@@ -100,7 +100,10 @@ Behind **Advanced** on a profile, grouped:
 | **Security** | Host-key verification, remote clipboard image writes |
 
 Everything blank means "the library default", so you only fill in what you
-actually need to override.
+actually need to override. The one default tty7 picks itself is compression:
+blank asks for `zlib@openssh.com` first and falls back to `none` when the
+server has no zlib, because reconnecting replays every pane's history and that
+history compresses very well. Write `none` (or `no`) to turn it off.
 
 ## Copying a remote image to this machine
 

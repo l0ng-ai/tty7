@@ -5,6 +5,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use tty7_core::client::{ControlClient, PaneClient, PaneSession};
 use tty7_core::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
 use tty7_core::core::session::WorkspaceId;
+use tty7_core::core::term_modes::{Query, TerminalModes};
 use tty7_core::daemon::control::{
     ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo,
 };
@@ -264,13 +265,15 @@ impl Backend for RealBackend {
             .running
             .take()
             .ok_or_else(|| anyhow!("run_wait without a spawned command"))?;
+        let mut modes = TerminalModes::new();
         let code = loop {
             match session.recv() {
-                Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
+                Ok(msg @ (DaemonMsg::Output(_) | DaemonMsg::Snapshot(_))) => {
+                    let bytes = handle_run_frame(&mut modes, &msg, |reply| session.input(reply));
                     // Not `stdout.write_all`: a caller who stopped reading
                     // (`tty7 run -- … | head`) must end the pipeline, not turn
                     // into an error about the command we were streaming.
-                    crate::stdio::out(&bytes);
+                    crate::stdio::out(bytes);
                 }
                 Ok(DaemonMsg::Exited { code }) => break code,
                 Ok(_) => {}
@@ -538,6 +541,36 @@ fn target_for(route: &RouteInfo) -> Result<RouteTarget> {
     route.target().map_err(|e| anyhow!(e))
 }
 
+/// Streams a `tty7 run` output/snapshot frame and answers terminal queries on
+/// live `Output` frames.
+///
+/// `run_spawn` attaches as the pane's subscriber, so the daemon leaves queries
+/// to this client; on Windows, the bundled ConPTY stalls ~3s waiting on DA1
+/// (`CSI c`). `Snapshot` bytes predate attach and were already answered by the
+/// daemon while detached, so they must not be answered again.
+fn handle_run_frame<'a>(
+    modes: &mut TerminalModes,
+    msg: &'a DaemonMsg,
+    mut send: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> &'a [u8] {
+    match msg {
+        DaemonMsg::Output(bytes) => {
+            modes.feed(bytes);
+            let owed = modes.take_queries();
+            if !owed.is_empty() {
+                let dark = owed.contains(&Query::ColorScheme)
+                    && tty7_core::core::machine::appearance().dark;
+                for query in owed {
+                    let _ = send(query.reply(dark));
+                }
+            }
+            bytes
+        }
+        DaemonMsg::Snapshot(bytes) => bytes,
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +704,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("jump/proxy chain"), "{err}");
+    }
+
+    #[test]
+    fn run_answers_terminal_queries_on_live_output_including_split_chunks() {
+        let mut modes = TerminalModes::new();
+        let mut sent = Vec::new();
+
+        let first = DaemonMsg::Output(b"\x1b[1t\x1b[".to_vec());
+        let out = handle_run_frame(&mut modes, &first, |reply| {
+            sent.extend_from_slice(reply);
+            Ok(())
+        });
+        assert_eq!(out, b"\x1b[1t\x1b[");
+        assert!(sent.is_empty());
+
+        let second = DaemonMsg::Output(b"c\x1b[?996n".to_vec());
+        let out = handle_run_frame(&mut modes, &second, |reply| {
+            sent.extend_from_slice(reply);
+            Ok(())
+        });
+        assert_eq!(out, b"c\x1b[?996n");
+
+        let dark = tty7_core::core::machine::appearance().dark;
+        let mut expected = Query::DeviceAttributes.reply(dark).to_vec();
+        expected.extend_from_slice(Query::ColorScheme.reply(dark));
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn run_does_not_answer_queries_inside_snapshots() {
+        let mut modes = TerminalModes::new();
+        let mut sent = Vec::new();
+        let snap = DaemonMsg::Snapshot(b"\x1b[c\x1b[?996n".to_vec());
+        let out = handle_run_frame(&mut modes, &snap, |reply| {
+            sent.extend_from_slice(reply);
+            Ok(())
+        });
+        assert_eq!(out, b"\x1b[c\x1b[?996n");
+        assert!(sent.is_empty());
     }
 }

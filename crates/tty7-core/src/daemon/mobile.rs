@@ -11,8 +11,9 @@
 //! daemon:
 //!
 //! - `tty7-app --daemon` runs itself, as `tty7-app --mobile-gateway`;
-//! - the lean `tty7-server` runs a `tty7-gateway` beside it or on `PATH`.
-//!   It links nothing of the gateway, and a machine without one says so in
+//! - the lean `tty7-server` runs a `tty7-gateway` beside it or on `PATH`,
+//!   or else the `tty7-app` beside it, as `tty7-app --mobile-gateway`. It
+//!   links nothing of the gateway, and a machine with neither says so in
 //!   the status file rather than seeming to start forever.
 //!
 //! The child's stdin is a pipe from here, and the gateway exits when that
@@ -155,7 +156,7 @@ fn note(noted: &mut Option<String>, why: String) {
 fn start() -> Result<Child, String> {
     let mut cmd = gateway_command().ok_or_else(|| {
         "this tty7 server cannot run the mobile gateway: there is no tty7-gateway \
-         beside it or on PATH"
+         or tty7-app beside it, and no tty7-gateway on PATH"
             .to_string()
     })?;
     if let Some(dir) = config_dir_path() {
@@ -187,23 +188,40 @@ fn stop(mut child: Child) {
 /// The program that runs the gateway for this daemon, if it has one.
 fn gateway_command() -> Option<Command> {
     let exe = std::env::current_exe().ok()?;
+    gateway_command_for(&exe, std::env::var_os("PATH"))
+}
+
+/// [`gateway_command`] for a daemon running as `exe`, with `path` as `PATH`.
+fn gateway_command_for(exe: &Path, path: Option<std::ffi::OsString>) -> Option<Command> {
     if exe.file_stem().and_then(|s| s.to_str()) == Some("tty7-app") {
-        let mut cmd = Command::new(&exe);
+        let mut cmd = Command::new(exe);
         cmd.arg(GATEWAY_FLAG);
         return Some(cmd);
     }
     let name = format!("tty7-gateway{}", std::env::consts::EXE_SUFFIX);
     let beside = exe.with_file_name(&name);
-    let program = if beside.is_file() {
-        beside
+    let found = if beside.is_file() {
+        Some(beside)
     } else {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|dir| dir.join(&name))
-            .find(|path| path.is_file())?
+        path.and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(&name))
+                .find(|path| path.is_file())
+        })
     };
-    let mut cmd = Command::new(program);
-    cmd.args(["serve", EXIT_WITH_STDIN_FLAG]);
-    Some(cmd)
+    if let Some(program) = found {
+        let mut cmd = Command::new(program);
+        cmd.args(["serve", EXIT_WITH_STDIN_FLAG]);
+        return Some(cmd);
+    }
+    // A tarball ships `tty7-app` beside `tty7-server` and no `tty7-gateway`:
+    // the app runs the gateway itself.
+    let app = exe.with_file_name(format!("tty7-app{}", std::env::consts::EXE_SUFFIX));
+    app.is_file().then(|| {
+        let mut cmd = Command::new(app);
+        cmd.arg(GATEWAY_FLAG);
+        cmd
+    })
 }
 
 /// Says why no gateway is running, where Settings will look. Written only
@@ -264,5 +282,74 @@ mod tests {
             json,
             serde_json::json!({"state": "running", "id": "k", "since": 1})
         );
+    }
+
+    /// A directory with an empty file for each of `names`, standing in for
+    /// the programs a daemon's neighbours might be.
+    fn dir_with(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        dir
+    }
+
+    fn args(cmd: &Command) -> Vec<&str> {
+        cmd.get_args().map(|a| a.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_app_runs_the_gateway_as_itself() {
+        let cmd = gateway_command_for(Path::new("/x/tty7-app"), None).unwrap();
+        assert_eq!(cmd.get_program(), "/x/tty7-app");
+        assert_eq!(args(&cmd), [GATEWAY_FLAG]);
+    }
+
+    #[test]
+    fn the_server_runs_the_gateway_beside_it() {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let gateway = format!("tty7-gateway{suffix}");
+        let dir = dir_with(&[&gateway]);
+        let server = dir.path().join(format!("tty7-server{suffix}"));
+        let cmd = gateway_command_for(&server, None).unwrap();
+        assert_eq!(cmd.get_program(), dir.path().join(&gateway));
+        assert_eq!(args(&cmd), ["serve", EXIT_WITH_STDIN_FLAG]);
+    }
+
+    #[test]
+    fn the_server_finds_the_gateway_on_path() {
+        let gateway = format!("tty7-gateway{}", std::env::consts::EXE_SUFFIX);
+        let (bin, other) = (dir_with(&[&gateway]), dir_with(&[]));
+        let path = std::env::join_paths([other.path(), bin.path()]).unwrap();
+        let cmd = gateway_command_for(&other.path().join("tty7-server"), Some(path)).unwrap();
+        assert_eq!(cmd.get_program(), bin.path().join(&gateway));
+    }
+
+    #[test]
+    fn the_server_has_no_gateway_when_nothing_is_there() {
+        let dir = dir_with(&[]);
+        assert!(gateway_command_for(&dir.path().join("tty7-server"), None).is_none());
+    }
+
+    #[test]
+    fn the_server_falls_back_to_the_app_beside_it() {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let app = format!("tty7-app{suffix}");
+        let dir = dir_with(&[&app]);
+        let server = dir.path().join(format!("tty7-server{suffix}"));
+        let cmd = gateway_command_for(&server, None).unwrap();
+        assert_eq!(cmd.get_program(), dir.path().join(&app));
+        assert_eq!(args(&cmd), [GATEWAY_FLAG]);
+    }
+
+    #[test]
+    fn a_gateway_is_preferred_to_the_app_beside_the_server() {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let gateway = format!("tty7-gateway{suffix}");
+        let dir = dir_with(&[&gateway, &format!("tty7-app{suffix}")]);
+        let server = dir.path().join(format!("tty7-server{suffix}"));
+        let cmd = gateway_command_for(&server, None).unwrap();
+        assert_eq!(cmd.get_program(), dir.path().join(&gateway));
+        assert_eq!(args(&cmd), ["serve", EXIT_WITH_STDIN_FLAG]);
     }
 }

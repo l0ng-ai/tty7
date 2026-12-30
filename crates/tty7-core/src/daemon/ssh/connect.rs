@@ -599,17 +599,72 @@ fn build_preferred(
         ordered.sort_by_key(|alg| !known_host_keys.iter().any(|k| same_key_type(k, alg)));
         p.key = Cow::Owned(ordered);
     }
-    if !a.compression.is_empty() {
-        let v: Vec<russh::compression::Name> = a
-            .compression
-            .iter()
-            .filter_map(|s| russh::compression::Name::try_from(s.as_str()).ok())
-            .collect();
-        if !v.is_empty() {
-            p.compression = Cow::Owned(v);
+    p.compression = compression_order(&a.compression);
+    p
+}
+
+/// What a connection asks for when its profile names no compression.
+///
+/// Compressed first, which is the opposite of OpenSSH's `Compression no`. A
+/// terminal link is not a file transfer: what crosses it is screen redraws, and
+/// a tty7 link carries a lot of them at once — every reconnect replays each
+/// pane's whole ring (up to 8 MiB of mostly spinner and status-line repaints)
+/// for every pane on the machine. That compresses about twentyfold; over a
+/// slow or relayed path the difference is a reconnect that takes seconds
+/// rather than minutes. `zlib@openssh.com` leads because it is the only zlib
+/// a current OpenSSH server offers (compression starts after auth), and
+/// `none` closes the list so a server without zlib still negotiates.
+const DEFAULT_COMPRESSION: &[russh::compression::Name] = &[
+    russh::compression::ZLIB_LEGACY,
+    russh::compression::ZLIB,
+    russh::compression::NONE,
+];
+
+/// The compression a profile's list asks for, in its order.
+///
+/// Blank means [`DEFAULT_COMPRESSION`]. The field sits under the ssh_config
+/// keyword `Compression`, whose values are `yes` and `no`, so those two are
+/// read as the keyword would be: `yes` is the default list and `no` is `none`
+/// alone. A list in which nothing parses falls back to the default rather than
+/// to russh's own, which puts `none` first.
+fn compression_order(names: &[String]) -> Cow<'static, [russh::compression::Name]> {
+    let mut v: Vec<russh::compression::Name> = Vec::new();
+    let mut push = |n: russh::compression::Name| {
+        if !v.contains(&n) {
+            v.push(n);
+        }
+    };
+    for name in names {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("yes") {
+            DEFAULT_COMPRESSION.iter().copied().for_each(&mut push);
+        } else if name.eq_ignore_ascii_case("no") {
+            push(russh::compression::NONE);
+        } else if let Ok(n) = russh::compression::Name::try_from(name) {
+            push(n);
         }
     }
-    p
+    if v.is_empty() {
+        Cow::Borrowed(DEFAULT_COMPRESSION)
+    } else {
+        Cow::Owned(v)
+    }
+}
+
+/// The spec a jump host is dialled with: its own, minus the default
+/// compression.
+///
+/// The only thing a jump hop carries is the next hop's SSH stream, which is
+/// encrypted and so incompressible; zlib there costs both ends CPU and saves
+/// nothing, and the hop it tunnels for compresses its own traffic anyway. A
+/// jump host whose profile names compression keeps what it names.
+pub(super) fn jump_hop(spec: &NativeSshSpec) -> Cow<'_, NativeSshSpec> {
+    if !spec.algorithms.compression.is_empty() {
+        return Cow::Borrowed(spec);
+    }
+    let mut hop = spec.clone();
+    hop.algorithms.compression = vec![russh::compression::NONE.as_ref().to_string()];
+    Cow::Owned(hop)
 }
 
 /// Whether two host-key algorithms stand for the same *key*.
@@ -647,6 +702,79 @@ mod tests {
 
         spec.keepalive_interval_s = Some(0);
         assert_eq!(keepalive(&spec).0, None);
+    }
+
+    fn compression_of(names: &[&str]) -> Vec<String> {
+        let a = SshAlgorithms {
+            compression: names.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let p = build_preferred(&a, &[]);
+        p.compression
+            .iter()
+            .map(|n| n.as_ref().to_string())
+            .collect()
+    }
+
+    /// A profile that names no compression asks for zlib ahead of none: the
+    /// whole-ring replay every reconnect sends compresses about twentyfold,
+    /// and a server without zlib still negotiates on the trailing `none`.
+    #[test]
+    fn blank_compression_asks_for_zlib_first_and_keeps_none_last() {
+        assert_eq!(
+            compression_of(&[]),
+            vec!["zlib@openssh.com", "zlib", "none"]
+        );
+    }
+
+    /// The field sits under the ssh_config keyword, so its two values mean
+    /// what they mean there; a list of names is taken as written.
+    #[test]
+    fn compression_reads_yes_and_no_like_the_ssh_config_keyword() {
+        assert_eq!(compression_of(&["no"]), vec!["none"]);
+        assert_eq!(compression_of(&["No"]), vec!["none"]);
+        assert_eq!(
+            compression_of(&["yes"]),
+            vec!["zlib@openssh.com", "zlib", "none"]
+        );
+        assert_eq!(compression_of(&["none"]), vec!["none"]);
+        assert_eq!(
+            compression_of(&["none", "zlib@openssh.com"]),
+            vec!["none", "zlib@openssh.com"]
+        );
+        assert_eq!(
+            compression_of(&["zlib@openssh.com", "yes"]),
+            vec!["zlib@openssh.com", "zlib", "none"],
+            "names the list already has are not repeated"
+        );
+    }
+
+    /// Nothing recognisable is the same as blank, not russh's own order,
+    /// which would quietly turn compression off.
+    #[test]
+    fn an_unrecognised_compression_list_falls_back_to_the_default() {
+        assert_eq!(
+            compression_of(&["lz4", "  "]),
+            vec!["zlib@openssh.com", "zlib", "none"]
+        );
+    }
+
+    /// A jump hop carries only the next hop's encrypted stream, so it skips
+    /// the default compression; a jump profile that asks for some keeps it.
+    #[test]
+    fn a_jump_hop_skips_the_default_compression_unless_its_profile_asks() {
+        let mut spec = super::super::test_support::base_spec();
+        let hop = jump_hop(&spec);
+        assert_eq!(hop.algorithms.compression, vec!["none".to_string()]);
+        assert_eq!(
+            build_preferred(&hop.algorithms, &[]).compression.as_ref(),
+            &[russh::compression::NONE]
+        );
+
+        spec.algorithms.compression = vec!["zlib@openssh.com".into()];
+        let hop = jump_hop(&spec);
+        assert!(matches!(hop, Cow::Borrowed(_)));
+        assert_eq!(hop.algorithms.compression, vec!["zlib@openssh.com"]);
     }
 
     #[test]

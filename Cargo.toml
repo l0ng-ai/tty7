@@ -164,7 +164,7 @@ resvg = { version = "0.47", default-features = false }
 # which tty7's AppImage doesn't bundle and the x11/wayland gpui backends don't
 # pull. Linux instead uses `ksni` below.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-tray-icon = "0.24"
+tray-icon = "0.25"
 
 # The pty-size ioctl in `terminal::generator` is the only libc user left in the
 # GUI (the daemon's own libc calls went to tty7-core), and it is Unix-only — so

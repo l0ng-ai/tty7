@@ -337,6 +337,13 @@ fn link_path_style(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EditorHandoff {
+    cycle: u64,
+    prompt_start_seq: u64,
+    interrupt_seq: Option<u64>,
+}
+
 pub struct TerminalView {
     pub terminal: RemoteTerminal,
     host_id: crate::ui::host_ops::HostId,
@@ -356,6 +363,8 @@ pub struct TerminalView {
     /// See [`displayed_registry`]. Shared with the registry so the app can
     /// flip it during a draw without an entity access.
     displayed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last_output_paint: Option<std::time::Instant>,
+    output_paint_pending: bool,
     pub font: Font,
     pub font_bold: Option<Font>,
     pub font_italic: Option<Font>,
@@ -442,6 +451,10 @@ pub struct TerminalView {
     /// root while the shell sits in a member crate.
     link_repo_root: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>,
     link_repo_root_pending: bool,
+    /// Directories a click's hunt found a relative path measured from, newest
+    /// first, and the host they are on. Tried after the pane's own roots so
+    /// the next path the same program prints underlines without a hunt.
+    link_learned_roots: (crate::ui::host_ops::HostId, Vec<std::path::PathBuf>),
     /// The verdict of `should_show_context_menu` for the most recent right
     /// mouse-down, latched so the menu builder — which gpui-component runs on a
     /// deferred callback, one turn after the click — can still see the
@@ -468,6 +481,9 @@ pub struct TerminalView {
     /// see [`super::composer`].
     pub(super) composer: Option<super::composer::Composer>,
     pub(super) composer_focused: bool,
+    /// Set by the Copy action when it hands its chord back to a kitty app
+    /// with nothing selected; `on_key_down` then sends that keystroke itself.
+    copy_handed_back: bool,
     pub(super) search_case_sensitive: bool,
     pub(super) search_regex: bool,
     pub(super) search_regex_error: bool,
@@ -483,6 +499,7 @@ pub struct TerminalView {
     /// the flash: a burst of bells holds one steady flash instead of strobing.
     bell_epoch: u64,
     pub report_mouse: bool,
+    pub report_mouse_motion: Option<bool>,
     last_at_prompt: bool,
     last_typeahead_blocked: bool,
     running_since: Option<std::time::Instant>,
@@ -554,8 +571,7 @@ pub struct TerminalView {
     /// keystroke, like the integration notice.
     remote_completion_notice: Option<String>,
     completion_generation: u64,
-    editor_handoff: Option<u64>,
-    editor_handoff_interrupt_seq: Option<u64>,
+    editor_handoff: Option<EditorHandoff>,
     reverse_search: Option<ReverseSearch>,
     integration_notice: Option<String>,
     integration_notice_shown: bool,
@@ -1850,6 +1866,7 @@ impl TerminalView {
             .as_ref()
             .map(crate::core::config::gpui_font_features);
         let report_mouse = config.mouse_reporting;
+        let report_mouse_motion = config.mouse_motion_reporting;
         let prompt_editor = config.prompt_editor;
         let agent_detection_armed = !terminal.reattached();
         let mut font = gpui::font(font_family);
@@ -2007,6 +2024,8 @@ impl TerminalView {
             remote_clipboard_write_generation: 0,
             focus_handle,
             displayed,
+            last_output_paint: None,
+            output_paint_pending: false,
             font,
             font_bold,
             font_italic,
@@ -2038,11 +2057,13 @@ impl TerminalView {
             cell_geom: None,
             ime_anchor: None,
             report_mouse,
+            report_mouse_motion,
             last_hover_cell: None,
             link_modifier_down: false,
             link_probes: Default::default(),
             link_repo_root: None,
             link_repo_root_pending: false,
+            link_learned_roots: (crate::ui::host_ops::HostId::LOCAL, Vec::new()),
             context_menu_allowed: true,
             menu_link: None,
             scroll_debt: 0.,
@@ -2055,6 +2076,7 @@ impl TerminalView {
             search_focused: false,
             composer: None,
             composer_focused: false,
+            copy_handed_back: false,
             search_case_sensitive: false,
             search_regex: false,
             search_regex_error: false,
@@ -2103,7 +2125,6 @@ impl TerminalView {
             completion: None,
             completion_generation: 0,
             editor_handoff: None,
-            editor_handoff_interrupt_seq: None,
             remote_completion_inflight: false,
             remote_completion_notice: None,
             reverse_search: None,
@@ -2275,6 +2296,18 @@ impl TerminalView {
             return true;
         };
         crate::ui::remote_workspace::workspace_accepts_input(cx, ws)
+    }
+
+    /// See [`RemoteTerminal::replay_settled`]: raised once the link this pane
+    /// adopted last has finished replaying.
+    pub fn replay_settled(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.terminal.replay_settled()
+    }
+
+    /// Whether the app last declared this pane on screen (see
+    /// [`declare_displayed`]).
+    pub fn is_displayed(&self) -> bool {
+        self.displayed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn relink_plan(&self) -> (u64, TermSize, u16, u16) {
@@ -2620,11 +2653,23 @@ impl TerminalView {
                 break write;
             }
             self.terminal.finish_clipboard_write();
-            self.terminal.write(tty7_core::core::clipboard::response(
-                write.id.as_deref(),
-                "EPERM",
-            ));
+            if write.mime != tty7_core::core::clipboard::TEXT_PLAIN_MIME {
+                self.terminal.write(tty7_core::core::clipboard::response(
+                    write.id.as_deref(),
+                    "EPERM",
+                ));
+            }
         };
+
+        if write.mime == tty7_core::core::clipboard::TEXT_PLAIN_MIME {
+            self.terminal.finish_clipboard_write();
+            match String::from_utf8(write.data) {
+                Ok(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Err(_) => log::warn!("refusing remote clipboard text: not valid UTF-8"),
+            }
+            self.poll_remote_clipboard_write(cx);
+            return;
+        }
 
         let generation = self.remote_clipboard_write_generation;
         self.remote_clipboard_write_in_flight = Some(generation);
@@ -2660,6 +2705,39 @@ impl TerminalView {
         .detach();
     }
 
+    /// Limit only output-driven invalidations. The event reader must stay
+    /// responsive to PTY queries, clipboard requests and child exits.
+    fn repaint_on_output(&mut self, cx: &mut Context<Self>) {
+        const FRAME: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 60);
+        if !self.is_displayed() || self.output_paint_pending {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let elapsed = self
+            .last_output_paint
+            .map_or(FRAME, |last| now.duration_since(last));
+        if elapsed >= FRAME {
+            self.last_output_paint = Some(now);
+            cx.notify();
+            return;
+        }
+
+        // Flush the last partial frame even if the burst stops here.
+        self.output_paint_pending = true;
+        let timer = cx.background_executor().timer(FRAME - elapsed);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                view.output_paint_pending = false;
+                if view.is_displayed() {
+                    view.last_output_paint = Some(cx.background_executor().now());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn handle_event(&mut self, ev: AlacEvent, cx: &mut Context<Self>) {
         self.terminal.poll_exited();
         self.sync_typeahead_owner();
@@ -2675,9 +2753,7 @@ impl TerminalView {
                 // chrome's per-frame entity reads keep every pane in the
                 // window's tracked set, so an ungated notify from a
                 // background tab would dirty the window at output rate.
-                if self.displayed.load(std::sync::atomic::Ordering::Relaxed) {
-                    cx.notify();
-                }
+                self.repaint_on_output(cx);
             }
             AlacEvent::Title(title) => self.set_title_when_settled(title, cx),
             AlacEvent::ResetTitle => self.set_title_when_settled(self.default_title.clone(), cx),
@@ -2748,6 +2824,7 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let copy_handed_back = std::mem::take(&mut self.copy_handed_back);
         let link_dropped_on_a_remote_pane =
             self.workspace().is_some() && !self.terminal.child_exited();
         if self.terminal.exited && !link_dropped_on_a_remote_pane {
@@ -2791,6 +2868,35 @@ impl TerminalView {
             return;
         }
 
+        // The Copy action handed its chord back: a kitty app owns the keyboard
+        // and nothing is selected. Confirm the keystroke actually matches a
+        // single-keystroke Copy binding (so a menu or palette dispatch cannot
+        // hijack the next unrelated key), encode it from one reading of the
+        // keyboard modes so it cannot leave as ETX if the app drops the
+        // protocol in between, and keep it out of the interrupt bookkeeping
+        // below: CSI 99;6u is not an interrupt.
+        if copy_handed_back
+            && window
+                .bindings_for_action(&CopyText)
+                .iter()
+                .any(|b| matches!(b.keystrokes(), [only] if ks.should_match(only)))
+        {
+            let flags = self.key_flags();
+            if flags.kitty_active() && !self.input_active() {
+                if let Some(bytes) = super::input::keystroke_to_bytes(ks, flags) {
+                    self.send_shortcut_bytes(&bytes, ks.key.as_str(), cx);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+C with nothing selected goes to the foreground app, which can
+        // only be told about Cmd through the kitty protocol. Cmd+X is left
+        // out: it falls through even over a terminal selection, which sending
+        // it would clear. No other Cmd chord gains a Super report, so ⌃⌘F and
+        // ⌃⌘Space still send nothing and reach the menu.
+        let mut cmd_c_fell_through = false;
         if m.platform && !m.control && !m.alt {
             match self.handle_cmd_shortcut(ks, window, cx) {
                 CmdKey::Consumed => {
@@ -2798,7 +2904,7 @@ impl TerminalView {
                     return;
                 }
                 CmdKey::Bubble => return,
-                CmdKey::FallThrough => {}
+                CmdKey::FallThrough => cmd_c_fell_through = ks.key == "c",
             }
         }
 
@@ -2860,11 +2966,19 @@ impl TerminalView {
             // a fresh prompt whose A/B report is consequently true -> true and
             // does not advance prompt_cycle. Remember this report boundary so
             // that fresh prompt can still return ownership to the local editor.
-            self.editor_handoff_interrupt_seq = Some(self.terminal.prompt_seq());
+            let seq = self.terminal.prompt_seq();
+            if let Some(handoff) = self.editor_handoff.as_mut() {
+                handoff.interrupt_seq = Some(seq);
+            }
         }
 
         let kitty = self.key_flags();
-        if let Some(bytes) = super::input::keystroke_to_bytes(ks, kitty) {
+        let bytes = if cmd_c_fell_through {
+            super::input::cmd_fallthrough_to_bytes(ks, kitty)
+        } else {
+            super::input::keystroke_to_bytes(ks, kitty)
+        };
+        if let Some(bytes) = bytes {
             let plain = !m.control && !m.alt && !m.platform;
             let boundary = typeahead_boundary(ks.key.as_str(), m);
             let interrupt = boundary.is_some();
@@ -3698,6 +3812,9 @@ impl TerminalView {
                 .lock()
                 .mode()
                 .contains(TermMode::MOUSE_MOTION)
+            || !self
+                .report_mouse_motion
+                .unwrap_or_else(|| self.agent() != Some(crate::core::cli_agent::CLIAgent::Claude))
         {
             return;
         }
@@ -5112,12 +5229,24 @@ impl TerminalView {
     }
 
     fn handoff_active(&self) -> bool {
-        self.editor_handoff == Some(self.terminal.prompt_cycle())
-            && self
-                .editor_handoff_interrupt_seq
+        let Some(handoff) = self.editor_handoff else {
+            return false;
+        };
+        handoff.cycle == self.terminal.prompt_cycle()
+            && handoff.prompt_start_seq == self.terminal.prompt_start_seq()
+            && handoff
+                .interrupt_seq
                 .is_none_or(|seq| self.terminal.prompt_seq() <= seq)
             && self.terminal.at_prompt()
             && !self.on_alt_screen()
+    }
+
+    fn arm_editor_handoff(&mut self) {
+        self.editor_handoff = Some(EditorHandoff {
+            cycle: self.terminal.prompt_cycle(),
+            prompt_start_seq: self.terminal.prompt_start_seq(),
+            interrupt_seq: None,
+        });
     }
 
     fn shell_owns_prompt(&self) -> bool {
@@ -5694,8 +5823,7 @@ impl TerminalView {
             }
         }
         self.cmd.clear();
-        self.editor_handoff = Some(self.terminal.prompt_cycle());
-        self.editor_handoff_interrupt_seq = None;
+        self.arm_editor_handoff();
         self.send_to_pty(chord, cx);
     }
 
@@ -5757,16 +5885,16 @@ impl TerminalView {
             ),
         };
         let Some(comp) = comp else {
-            if self.spawn_remote_path_completion(&line, cursor, forward, cx) {
+            if self.spawn_remote_path_completion(&line, cursor, cx) {
                 return;
             }
             log::debug!(
                 target: "tty7::completion",
-                "handing the line to the shell: no candidates for {line:?} at {cursor} \
-                 (local cwd {cwd:?}, share cwd {share_cwd:?}, remote cwd {:?})",
+                "no candidates for {line:?} at {cursor} \
+                 (local cwd {cwd:?}, share cwd {share_cwd:?}, remote cwd {:?}); \
+                 keeping native prompt",
                 self.remote_ssh_cwd(),
             );
-            self.handoff_tab_to_shell(!forward, cx);
             return;
         };
 
@@ -5875,7 +6003,6 @@ impl TerminalView {
         &mut self,
         line: &str,
         cursor: usize,
-        forward: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(cwd) = self.remote_ssh_cwd() else {
@@ -5921,8 +6048,9 @@ impl TerminalView {
                         L10nKey::CompletionRemoteListingFailed,
                         &[("error", &error)],
                     ));
+                } else {
+                    view.remote_path_results(req, &line, cursor, entries, cx);
                 }
-                view.remote_path_results(req, &line, cursor, entries, forward, cx);
                 // An empty listing closes the menu without one — the pill
                 // still has to come down.
                 cx.notify();
@@ -5938,7 +6066,6 @@ impl TerminalView {
         line: &str,
         cursor: usize,
         listed: Vec<crate::daemon::protocol::SftpEntry>,
-        forward: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(reason) = self
@@ -5974,7 +6101,10 @@ impl TerminalView {
             cands.len()
         );
         if cands.is_empty() {
-            self.handoff_tab_to_shell(!forward, cx);
+            log::debug!(
+                target: "tty7::completion",
+                "no remote path candidates for {line:?}; keeping native prompt"
+            );
             return;
         }
         self.offer_candidates(line, req.word_start, req.cursor, cands, 0, cx);
@@ -6661,6 +6791,9 @@ impl TerminalView {
                 ..,
             ) => self.open_file_link(path, line, column, is_dir, window, cx),
             LinkAt::Unresolved { candidate, pending } => {
+                if !pending && self.hunt_link(&candidate, window, cx) {
+                    return true;
+                }
                 return self.report_unresolved_link(&candidate, pending, window, cx);
             }
             LinkAt::None => return false,
@@ -6801,6 +6934,72 @@ impl TerminalView {
         if let Err(e) = outcome {
             self.warn_file_open_failed(&path, &e, window, cx);
         }
+    }
+
+    /// Goes looking for a relative path none of the pane's roots hold, and
+    /// opens it once found - see [`super::link_hunt`]. Returns whether a hunt
+    /// was started; when it comes back empty it reports the miss itself.
+    fn hunt_link(
+        &mut self,
+        candidate: &super::search::FileCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let roots = self.link_roots(cx);
+        let repo_root = match (&self.link_repo_root, roots.cwd()) {
+            (Some((asked_for, root)), Some(cwd)) if asked_for == cwd => root.clone(),
+            _ => None,
+        };
+        let style = roots.style;
+        let Some(hunt) = super::link_hunt::LinkHunt::new(candidate, &roots, repo_root) else {
+            return false;
+        };
+        let Some(host) = self.host(cx) else {
+            return false;
+        };
+        let host_id = self.host_id;
+        let candidate = candidate.clone();
+        crate::ui::host_ops::HostOps::run_in(
+            host,
+            window,
+            cx,
+            move |h| hunt.run(&mut super::link_hunt::HostHuntFs { host: h, style }),
+            move |view, found, window, cx| {
+                // The pane may have been pointed at another host while the hunt
+                // ran; a path found on the old one means nothing on the new.
+                if view.host_id != host_id {
+                    return;
+                }
+                let Some(found) = found else {
+                    view.report_unresolved_link(&candidate, false, window, cx);
+                    return;
+                };
+                view.learn_link_root(found.base);
+                view.recompute_link_hover(cx);
+                view.open_file_link(
+                    found.path,
+                    candidate.line,
+                    candidate.column,
+                    found.is_dir,
+                    window,
+                    cx,
+                );
+            },
+        );
+        true
+    }
+
+    /// Keeps `base` as a root for this pane's relative paths, newest first.
+    fn learn_link_root(&mut self, base: std::path::PathBuf) {
+        const MAX_LEARNED_ROOTS: usize = 4;
+        let (host, roots) = &mut self.link_learned_roots;
+        if *host != self.host_id {
+            *host = self.host_id;
+            roots.clear();
+        }
+        roots.retain(|root| *root != base);
+        roots.insert(0, base);
+        roots.truncate(MAX_LEARNED_ROOTS);
     }
 
     /// Says why a path-shaped token did not open anything.
@@ -7081,7 +7280,8 @@ impl TerminalView {
             pending |= matches!(answer, super::search::Probe::Unknown);
             answer
         };
-        let link = super::search::link_at(&text, click_idx, &roots, files, &mut probe);
+        let (link, candidates) =
+            super::search::link_at_with_candidates(&text, click_idx, &roots, files, &mut probe);
         // `probe` holds the cache borrow; nothing below touches it, so the
         // borrow ends here and `self` is whole again for the flush.
         self.flush_link_probes(cx);
@@ -7106,7 +7306,7 @@ impl TerminalView {
             // Nothing answered. Hand back what the token *said* so a click can
             // say so out loud instead of looking broken.
             None => match files
-                .then(|| super::search::unresolved_candidate(&text, click_idx, roots.style))
+                .then(|| super::search::unresolved_candidate(&candidates, roots.style))
                 .flatten()
             {
                 Some(candidate) => LinkAt::Unresolved { candidate, pending },
@@ -7161,6 +7361,15 @@ impl TerminalView {
             && *root != cwd
         {
             dirs.push(root.clone());
+        }
+        // Where earlier clicks found this pane's paths measured from: a coding
+        // agent keeps printing from the same repository it was working in.
+        if self.link_learned_roots.0 == self.host_id {
+            for root in &self.link_learned_roots.1 {
+                if !dirs.contains(root) {
+                    dirs.push(root.clone());
+                }
+            }
         }
         super::search::LinkRoots {
             dirs,
@@ -7999,8 +8208,28 @@ impl Render for TerminalView {
                     this.drop_remote_path(drag, cx);
                 },
             ))
-            .on_action(cx.listener(|this, _: &CopyText, _w, cx| {
-                this.copy_contextual(false, false, cx);
+            .on_action(cx.listener(|this, _: &CopyText, window, cx| {
+                // Nothing selected, and an app that negotiated the kitty
+                // protocol owns the keyboard: it may keep a selection of its
+                // own (Claude Code binds copy to Ctrl+Shift+C off macOS), so
+                // hand the chord back for `on_key_down` to send as kitty
+                // spells it, CSI 99;6u. Without the protocol Ctrl+Shift+C
+                // could only leave as ETX, an interrupt, and the prompt editor
+                // would read it as Ctrl+C, so both keep it here. Only a
+                // single-keystroke binding is handed back: of `ctrl-k ctrl-c`
+                // the key handler would see just the Ctrl+C.
+                let copy_bindings = window.bindings_for_action(&CopyText);
+                if !this.copy_contextual(false, false, cx)
+                    && !this.input_active()
+                    && this.key_flags().kitty_active()
+                    && !copy_bindings.is_empty()
+                    && copy_bindings
+                        .iter()
+                        .all(|binding| binding.keystrokes().len() == 1)
+                {
+                    this.copy_handed_back = true;
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &CopyRaw, _w, cx| {
                 // Nothing selected: let the chord reach the key handler.
@@ -13460,7 +13689,7 @@ mod gpui_tests {
                 }
                 view.handle_editor_key(&key("left"), cx);
                 view.handle_editor_key(&key("left"), cx);
-                view.complete_tab(true, cx);
+                view.handoff_tab_to_shell(false, cx);
             })
             .unwrap();
         assert_eq!(
@@ -13475,7 +13704,43 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn tab_with_no_candidates_hands_the_line_to_the_shell(cx: &mut TestAppContext) {
+    fn tab_with_no_candidates_keeps_the_native_prompt_active(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, _, cx| {
+                for line in ["cat srcc", "ls --col", "zzqqx", ""] {
+                    view.cmd.set(line);
+                    view.complete_tab(true, cx);
+                    assert!(
+                        view.input_active(),
+                        "0-match Tab on {line:?} must keep the native prompt active"
+                    );
+                    assert!(view.editor_handoff.is_none());
+                    assert_eq!(view.cmd.text(), line);
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "0-match Tab must not hand the line to the shell PTY"
+        );
+    }
+
+    #[gpui::test]
+    fn handoff_stays_active_on_same_prompt_redraw_and_clears_on_command_cycle(
+        cx: &mut TestAppContext,
+    ) {
         let (window, mut daemon) = harness(cx);
         DaemonMsg::Prompt {
             active: true,
@@ -13492,7 +13757,7 @@ mod gpui_tests {
                     type_char(view, ch, window, cx);
                 }
                 assert_eq!(view.cmd.text(), "zzqqx");
-                view.complete_tab(true, cx);
+                view.handoff_tab_to_shell(false, cx);
                 assert_eq!(view.cmd.text(), "", "the line moved to the shell");
                 assert!(
                     !view.input_active(),
@@ -13572,7 +13837,7 @@ mod gpui_tests {
                 for ch in ["z", "z", "q", "q", "x"] {
                     type_char(view, ch, window, cx);
                 }
-                view.complete_tab(true, cx);
+                view.handoff_tab_to_shell(false, cx);
                 assert!(!view.input_active(), "Tab handed this line to the shell");
                 view.on_key_down(
                     &KeyDownEvent {
@@ -13638,12 +13903,12 @@ mod gpui_tests {
         window
             .update(cx, |view, _, cx| {
                 view.cmd.set("ls /nope/");
-                view.editor_handoff = Some(view.terminal.prompt_cycle());
+                view.arm_editor_handoff();
                 assert!(!view.input_active(), "the shell owns this prompt already");
 
                 let req =
                     super::completion::remote_path_request("ls /nope/", 9, "/home/u").unwrap();
-                view.remote_path_results(req, "ls /nope/", 9, Vec::new(), true, cx);
+                view.remote_path_results(req, "ls /nope/", 9, Vec::new(), cx);
 
                 assert_eq!(
                     view.cmd.text(),
@@ -13845,6 +14110,149 @@ mod gpui_tests {
                 assert_eq!(s.filtered.len(), 1);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn case_insensitive_path_tab_keeps_the_native_prompt_active(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().to_path_buf();
+        std::fs::write(dir.join("README.md"), b"").unwrap();
+        std::fs::write(dir.join("README.zh-CN.md"), b"").unwrap();
+
+        DaemonMsg::Cwd(dir.clone()).encode(&mut daemon).unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_input_active(&window, cx);
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    view.local_cwd().as_deref() == Some(dir.as_path())
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                for ch in ["c", "a", "t", " ", "r", "e", "a", "d", "m", "e"] {
+                    type_char(view, ch, window, cx);
+                }
+                view.complete_tab(true, cx);
+                assert!(
+                    view.input_active(),
+                    "case-insensitive path completion must keep the native prompt active"
+                );
+                assert!(view.editor_handoff.is_none());
+                assert_eq!(view.cmd.text(), "cat README.");
+                assert!(view.completion.is_some());
+
+                view.commit_text("m", cx);
+                let s = view
+                    .completion
+                    .as_ref()
+                    .expect("completion should stay open after typing 'm'");
+                assert_eq!(s.filtered.len(), 1);
+                assert_eq!(s.selected().unwrap().text, "README.md");
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "nothing should be handed to the shell PTY"
+        );
+    }
+
+    #[gpui::test]
+    fn fresh_prompt_start_mark_after_tab_handoff_returns_the_editor(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness(cx);
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, window, cx| {
+                for ch in ["z", "z", "q", "q", "x"] {
+                    type_char(view, ch, window, cx);
+                }
+                view.handoff_tab_to_shell(false, cx);
+                assert!(!view.input_active(), "Tab handed this line to the shell");
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"zzqqx".to_vec())
+        );
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(b"\t".to_vec()));
+
+        // Same-prompt redraw (only 133;B, no 133;A) must keep the handoff active.
+        DaemonMsg::Output(b"\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let applied = window
+                .update(cx, |view, _, _| view.terminal.prompt_seq() >= 2)
+                .unwrap();
+            if applied {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    !view.input_active(),
+                    "same-prompt 133;B redraw must not re-engage the editor"
+                );
+            })
+            .unwrap();
+
+        // A fresh prompt (empty Enter / Ctrl+G / comment) emits live 133;A + 133;B
+        // without 133;C and must return ownership to the native editor.
+        DaemonMsg::Output(b"\x1b]133;A\x07\x1b]133;B\x07".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        wait_for_input_active(&window, cx);
+
+        window
+            .update(cx, |view, window, cx| {
+                type_char(view, "n", window, cx);
+                assert_eq!(
+                    view.cmd.text(),
+                    "n",
+                    "typing on the fresh prompt must go to tty7's editor"
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            None,
+            "fresh prompt typing must not go raw to the shell"
+        );
     }
 
     #[gpui::test]
@@ -14198,6 +14606,323 @@ mod gpui_tests {
 
         vcx.simulate_keystrokes("ctrl-j");
         assert_eq!(next_input_until_timeout(&mut daemon), Some(b"\n".to_vec()));
+    }
+
+    /// Claude Code's fullscreen mode owns its selection and binds copy to
+    /// Cmd+C, which it can only see when the terminal reports Super. With
+    /// nothing selected in the pane, the chord reaches it as kitty spells it.
+    #[gpui::test]
+    fn cmd_c_with_nothing_selected_reaches_a_kitty_tui_with_super(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                assert!(!view.has_selection());
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;9u".to_vec())
+        );
+
+        vcx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;10u".to_vec())
+        );
+
+        // Only Cmd+C is said: ⌃⌘F and ⌃⌘Space belong to the menu, Copy Raw
+        // with nothing selected sends nothing, and Cmd+X stays silent because
+        // it falls through even over a terminal selection. The next key is
+        // the first thing the PTY sees.
+        vcx.simulate_keystrokes("cmd-x");
+        vcx.simulate_keystrokes("ctrl-cmd-f");
+        vcx.simulate_keystrokes("ctrl-cmd-space");
+        vcx.simulate_keystrokes("cmd-alt-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[97;5u".to_vec())
+        );
+    }
+
+    /// Without the kitty protocol there is no way to say Cmd, so the chord
+    /// still sends nothing: the next key is the first thing the PTY sees.
+    #[gpui::test]
+    fn cmd_c_with_nothing_selected_sends_nothing_without_kitty(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("cmd-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x01]));
+    }
+
+    /// Off macOS Copy is Ctrl+Shift+C, and Claude Code's fullscreen mode binds
+    /// its own copy to the same chord. With nothing selected in the pane and
+    /// the kitty protocol on, the chord reaches the app instead of dying in
+    /// the Copy action.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_with_nothing_selected_reaches_a_kitty_tui(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                assert!(!view.has_selection());
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;6u".to_vec())
+        );
+    }
+
+    /// Dispatching `CopyText` from a menu or command palette (not a keystroke)
+    /// must not hijack the next unrelated key press.
+    #[gpui::test]
+    fn dispatched_copy_action_does_not_hijack_next_keystroke(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+                window.dispatch_action(Box::new(CopyText), cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        // Cmd+C should still go through `handle_cmd_shortcut` / Super path,
+        // not be swallowed as an unencoded `CopyText` hand-back.
+        vcx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[99;9u".to_vec())
+        );
+    }
+
+    /// Without the kitty protocol Ctrl+Shift+C has no spelling but ETX, which
+    /// would interrupt the foreground program, so Copy keeps it: the next key
+    /// is the first thing the PTY sees.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_with_nothing_selected_sends_nothing_without_kitty(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x01]));
+    }
+
+    /// A selection in the pane is still tty7's to copy, kitty or not: the
+    /// chord copies it and the app hears nothing.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_copies_a_pane_selection_under_kitty(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        DaemonMsg::Output(b"\x1b[>1uhello".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    // key_flags takes the term lock itself: ask it first.
+                    let kitty = view.key_flags().kitty_active();
+                    let term = view.terminal.term.lock();
+                    kitty && term.grid()[Line(0)][Column(4)].c == 'o'
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                let mut sel = Selection::new(
+                    SelectionType::Simple,
+                    Point::new(Line(0), Column(0)),
+                    Side::Left,
+                );
+                sel.update(Point::new(Line(0), Column(4)), Side::Right);
+                view.terminal.term.lock().selection = Some(sel);
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        assert_eq!(
+            vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("hello".to_string())
+        );
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[97;5u".to_vec())
+        );
+    }
+
+    /// A shell can turn the kitty protocol on at a prompt the editor owns.
+    /// There Ctrl+Shift+C must not reach the editor, which reads it as Ctrl+C,
+    /// nor the PTY: the line stays as typed and nothing is sent.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_shift_c_at_an_editor_prompt_under_kitty_sends_nothing(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| crate::ui::keymap::init(cx));
+        prompt_ready(&window, cx, &mut daemon);
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.input_active(), "the editor owns the prompt");
+                assert!(view.key_flags().kitty_active());
+                view.commit_text("echo hi", cx);
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-shift-c");
+        assert_eq!(next_input_until_timeout(&mut daemon), None);
+        window
+            .update(&mut vcx, |view, _, _| {
+                assert_eq!(view.cmd.text(), "echo hi")
+            })
+            .unwrap();
+    }
+
+    /// Of a two-keystroke Copy binding the key handler would see only the last
+    /// keystroke -- Ctrl+C for `ctrl-k ctrl-c`, an interrupt -- so with such a
+    /// binding Copy hands nothing back, even under kitty with nothing selected.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn a_two_keystroke_copy_binding_hands_nothing_back(cx: &mut TestAppContext) {
+        let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+        cx.update(|cx| {
+            crate::ui::keymap::init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-k ctrl-c",
+                CopyText,
+                Some("Terminal"),
+            )]);
+        });
+        DaemonMsg::Output(b"\x1b[>1u".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |view, _, _| view.key_flags().kitty_active())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.input_active(), "the foreground TUI owns input");
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+            })
+            .unwrap();
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-k ctrl-c");
+        vcx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            next_input_until_timeout(&mut daemon),
+            Some(b"\x1b[97;5u".to_vec())
+        );
     }
 
     #[gpui::test]
@@ -18603,6 +19328,88 @@ mod prompt_handover_tests {
             b"\x15\r".to_vec(),
             "an emptied line submits empty: the wipe is still owed, the seed is not"
         );
+    }
+
+    #[gpui::test]
+    fn hover_reports_follow_the_foreground_agent_and_keep_drags_and_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::core::cli_agent::CLIAgent;
+        let (window, mut daemon) = harness(cx);
+        output(&mut daemon, b"\x1b[?1003h\x1b[?1006h");
+        settle(cx, &window, "mouse tracking enabled", |view| {
+            view.mouse_mode()
+        });
+        let mods = Modifiers::default();
+        window
+            .update(cx, |v, _, _| v.mouse_motion(0, 0, &mods))
+            .unwrap();
+        DaemonMsg::Agent(Some(CLIAgent::Claude))
+            .encode(&mut daemon)
+            .unwrap();
+        settle(cx, &window, "Claude in foreground", |v| {
+            v.agent() == Some(CLIAgent::Claude)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                v.mouse_motion(1, 0, &mods);
+                v.mouse_press(MouseButton::Left, 2, 0, &mods);
+                v.mouse_drag(MouseButton::Left, 3, 0, &mods);
+                v.mouse_release(MouseButton::Left, 3, 0, &mods);
+                v.scroll(1, Some((4, 0)), &mods, cx);
+                v.report_mouse_motion = Some(true);
+                v.mouse_motion(5, 0, &mods);
+                v.report_mouse = false;
+                v.mouse_motion(6, 0, &mods);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            drain(&mut daemon),
+            b"\x1b[<35;1;1M\x1b[<0;3;1M\x1b[<32;4;1M\x1b[<0;4;1m\x1b[<64;5;1M\x1b[<35;6;1M"
+        );
+    }
+
+    #[gpui::test]
+    fn output_bursts_flush_the_last_frame_and_skip_hidden_panes(cx: &mut TestAppContext) {
+        let (window, _daemon) = harness(cx);
+        let first = window
+            .update(cx, |v, _, cx| {
+                v.handle_event(AlacEvent::Wakeup, cx);
+                let first = v.last_output_paint.unwrap();
+                assert!(!v.output_paint_pending);
+                for _ in 0..10 {
+                    v.handle_event(AlacEvent::Wakeup, cx);
+                }
+                assert!(v.output_paint_pending);
+                first
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(17));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, cx| {
+                assert!(!v.output_paint_pending);
+                assert!(v.last_output_paint.unwrap() > first);
+                v.handle_event(AlacEvent::Wakeup, cx);
+                assert!(v.output_paint_pending);
+                v.displayed
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(17));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, cx| {
+                assert!(!v.output_paint_pending);
+                let last = v.last_output_paint;
+                v.handle_event(AlacEvent::Wakeup, cx);
+                assert_eq!(v.last_output_paint, last);
+                assert!(!v.output_paint_pending);
+            })
+            .unwrap();
     }
 
     /// #1131: a wheel turned over one part of a TUI scrolled whichever part

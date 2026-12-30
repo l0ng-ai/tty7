@@ -97,7 +97,7 @@ pub fn load_with_shell_files(scope: &Scope, shell_files: Vec<(String, Vec<u8>)>)
     } else {
         let mut out = Vec::new();
         for (name, bytes) in &shell_files {
-            parse_history_file(name, &decode_history_file(name, bytes), &mut out);
+            parse_history_file(name, bytes, &mut out);
         }
         out
     };
@@ -372,7 +372,7 @@ fn read_shell_history_files(mut files: Vec<PathBuf>) -> Vec<Raw> {
         if let Ok(bytes) = std::fs::read(&path) {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let start = out.len();
-            parse_history_file(&name, &decode_history_file(&name, &bytes), &mut out);
+            parse_history_file(&name, &bytes, &mut out);
             // bash (and a bare HISTFILE) often have no per-line timestamp.
             // Borrow the file's mtime so those entries can still be ordered
             // against zsh/fish/tty7 records that do carry one — otherwise a
@@ -391,14 +391,13 @@ fn file_mtime_secs(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-fn stamp_missing(raw: &mut [Raw], ts: Option<u64>) {
-    let Some(ts) = ts else {
-        return;
-    };
-    for r in raw {
-        if r.ts.is_none() {
-            r.ts = Some(ts);
-        }
+fn stamp_missing(raw: &mut [Raw], file_mtime: Option<u64>) {
+    // A stable sort keeps untimed commands next to their neighbours. Only a
+    // wholly untimed file needs its mtime to order it against other sources.
+    let mut last = raw.iter().find_map(|entry| entry.ts).or(file_mtime);
+    for entry in raw {
+        entry.ts = entry.ts.or(last);
+        last = entry.ts;
     }
 }
 
@@ -407,14 +406,6 @@ fn stamp_missing(raw: &mut [Raw], ts: Option<u64>) {
 /// `$HISTFILE` alike. Those are UTF-8 continuation bytes, so most CJK text
 /// comes out escaped and decodes to mojibake unless it is undone first.
 const ZSH_META: u8 = 0x83;
-
-fn decode_history_file(name: &str, bytes: &[u8]) -> String {
-    if is_zsh_history(name, bytes) {
-        String::from_utf8_lossy(&unmetafy(bytes)).into_owned()
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
 
 /// Only zsh metafies. A bash or fish file can hold `0x83` as part of plain
 /// UTF-8 (`ー` is E3 83 BC), and unescaping it there would corrupt it. A
@@ -457,13 +448,14 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Which reader a history file gets, by file name. The remote side has only
-/// bytes and a name, so the choice has to hang off the name in both paths.
-fn parse_history_file(name: &str, content: &str, out: &mut Vec<Raw>) {
+/// Decode local and remote history with the same shell-specific record boundaries.
+fn parse_history_file(name: &str, bytes: &[u8], out: &mut Vec<Raw>) {
     if name == FISH_HISTORY_FILE {
-        parse_fish_history(content, out);
+        parse_fish_history(&String::from_utf8_lossy(bytes), out);
+    } else if is_zsh_history(name, bytes) {
+        parse_shell_history(&String::from_utf8_lossy(&unmetafy(bytes)), true, out);
     } else {
-        parse_shell_history(content, out);
+        parse_shell_history(&String::from_utf8_lossy(bytes), false, out);
     }
 }
 
@@ -487,11 +479,7 @@ fn parse_fish_history(content: &str, out: &mut Vec<Raw>) {
         if let Some(cmd) = line.strip_prefix("- cmd:") {
             out.extend(pending.take());
             let cmd = unescape_fish(cmd.trim());
-            // Everything downstream treats an entry as one line: `append`
-            // refuses embedded newlines, handing a line off to the shell bails
-            // on them, and the reverse-search menu draws one row per entry. A
-            // multiline command is skipped rather than half-supported — the
-            // same place bash and zsh multiline entries already land.
+            // Only single-line fish records are imported.
             if !cmd.is_empty() && !cmd.contains('\n') {
                 pending = Some(Raw::bare(cmd));
             }
@@ -542,26 +530,37 @@ fn unescape_fish(s: &str) -> String {
     out
 }
 
-fn parse_shell_history(content: &str, out: &mut Vec<Raw>) {
-    let mut pending_ts: Option<u64> = None;
-    for raw in content.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some(ts) = bash_timestamp(line) {
+fn parse_shell_history(content: &str, zsh: bool, out: &mut Vec<Raw>) {
+    let mut pending_ts = None;
+    let mut lines = content.lines();
+    while let Some(line) = lines.next() {
+        if !zsh && let Some(ts) = bash_timestamp(line) {
             pending_ts = Some(ts);
             continue;
         }
-        if let Some((cmd, zsh_ts)) = start_of_command(line) {
-            let cmd = cmd.trim();
-            if !cmd.is_empty() {
-                out.push(Raw {
-                    cmd: cmd.to_string(),
-                    cwd: None,
-                    ts: zsh_ts.or(pending_ts),
-                    exit: None,
-                });
+        let Some((cmd, ts)) = start_of_command(line) else {
+            pending_ts = None;
+            continue;
+        };
+        let ts = ts.or(pending_ts.take());
+        // zsh writes one extra backslash before each embedded newline.
+        // Continuation text (even a timestamp-looking line) belongs to this command.
+        let mut cmd = if zsh { cmd } else { cmd.trim() }.to_owned();
+        if zsh {
+            while cmd.ends_with('\\') {
+                let Some(next) = lines.next() else {
+                    return; // A write stopped halfway through this record.
+                };
+                cmd.pop();
+                cmd.push('\n');
+                cmd.push_str(next);
             }
         }
-        pending_ts = None;
+        if !cmd.trim().is_empty() {
+            let mut entry = Raw::bare(cmd);
+            entry.ts = ts;
+            out.push(entry);
+        }
     }
 }
 
@@ -597,13 +596,13 @@ mod tests {
 
     fn parse(content: &str) -> Vec<String> {
         let mut out = Vec::new();
-        parse_shell_history(content, &mut out);
+        parse_history_file("history", content.as_bytes(), &mut out);
         out.into_iter().map(|r| r.cmd).collect()
     }
 
     fn parse_ts(content: &str) -> Vec<(String, Option<u64>)> {
         let mut out = Vec::new();
-        parse_shell_history(content, &mut out);
+        parse_history_file("history", content.as_bytes(), &mut out);
         out.into_iter().map(|r| (r.cmd, r.ts)).collect()
     }
 
@@ -788,11 +787,22 @@ mod tests {
     }
 
     #[test]
-    fn multiline_commands_are_split_not_joined() {
-        let content = ": 1700000000:0;for f in *; do\\\necho $f\\\ndone\n";
-        let got = parse(content);
-        assert_eq!(got, ["for f in *; do\\", "echo $f\\", "done"]);
-        assert!(got.iter().all(|e| !e.contains('\n')));
+    fn zsh_multiline_history_recalls_commands_in_order() {
+        let content = b": 100:0;cat <<EOF\\\n  one\\\\\n#123\\\nEOF\n: 105:0;pwd\n";
+        let mut raw = Vec::new();
+        parse_history_file("custom-history", content, &mut raw);
+        stamp_missing(&mut raw, Some(200));
+        let h = normalize(raw);
+        assert_eq!(h.entries, ["cat <<EOF\n  one\\\n#123\nEOF", "pwd"]);
+        assert_eq!(h.meta[&h.entries[0]].ts, Some(100));
+    }
+
+    #[test]
+    fn zsh_plain_history_joins_lines_and_ignores_an_incomplete_tail() {
+        let mut raw = Vec::new();
+        parse_history_file(".zsh_history", b"one\\\ntwo\nunfinished\\\n", &mut raw);
+        assert_eq!(normalize(raw).entries, ["one\ntwo"]);
+        assert_eq!(parse("one\\\ntwo\n"), ["one\\", "two"]);
     }
 
     fn pair(cmd: &str, cwd: Option<&str>) -> Raw {
@@ -880,7 +890,11 @@ mod tests {
             },
         ];
         stamp_missing(&mut raw, Some(500));
-        assert_eq!(raw[0].ts, Some(500), "a bash line borrows the file mtime");
+        assert_eq!(
+            raw[0].ts,
+            Some(100),
+            "a leading untimed entry stays before its neighbour"
+        );
         assert_eq!(
             raw[1].ts,
             Some(100),
