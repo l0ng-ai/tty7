@@ -18,6 +18,13 @@ and ✕ takes the forward back down.
 Ports are forwarded once each. Remove one and it stays removed — the offer is
 made a single time per port, not on every poll.
 
+Ports from 32768 up are listed but not forwarded unasked. That is the range the
+OS picks from when a program asks for any free port, and what sits there is the
+program's own plumbing — every Claude Code session, language server and
+debugger holds one, on a new number each time it starts — not a server you
+meant to open. If one of them is something you want, its globe builds the
+forward on the click.
+
 The local port matches the remote one whenever it is free here. When it is not —
 something else on this machine already has `:3000` — the OS picks another and
 the row says which.
